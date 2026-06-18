@@ -615,7 +615,10 @@ std::vector<ListItem> enumerateSessions()
             li.detail = repository.empty() ? L"Copilot CLI" : repository;
 
             // Get timestamp
-            auto mtime = fs::last_write_time(entry.path());
+            // Use the cached directory_entry timestamp (populated by the
+            // directory walk) instead of fs::last_write_time(path), which does
+            // a second, redundant stat per session folder.
+            auto mtime = entry.last_write_time();
             auto sctp = std::chrono::time_point_cast<std::chrono::seconds>(
                 std::chrono::clock_cast<std::chrono::system_clock>(mtime));
             auto timeT = std::chrono::system_clock::to_time_t(sctp);
@@ -1285,6 +1288,14 @@ void renderEmpty()
     resetColor();
 }
 
+void renderLoading(const wchar_t* what)
+{
+    moveTo(4, 1);
+    setColorDimCyan();
+    wprintf(L"  Loading %ls\u2026", what);
+    resetColor();
+}
+
 // ─── Input Handling ─────────────────────────────────────────────────────────
 
 struct KeyEvent
@@ -1945,15 +1956,41 @@ int wmain()
     std::wstring newContainerImage;
     std::set<int> checkedItems; // Multi-select for Sessions/SSH/Web tabs
 
-    // Pre-load data for all tabs
+    // Tab data is lazy-loaded: enumerating some tabs is expensive (the
+    // Containers tab probes Docker/WSL, which can block for several seconds on
+    // a cold WSL), so loading every tab up-front made startup feel frozen.
+    // Instead, only the tab being viewed is enumerated, on first visit, with a
+    // "Loading…" hint painted first so the UI stays responsive.
     std::vector<ListItem> tabData[(int)Tab::COUNT];
-    tabData[(int)Tab::Sessions] = enumerateSessions();
-    tabData[(int)Tab::Apps] = enumerateApps();
-    tabData[(int)Tab::Containers] = enumerateContainers();
-    tabData[(int)Tab::Serial] = enumerateSerialPorts();
-    tabData[(int)Tab::SSHHosts] = enumerateSSHHosts();
-    tabData[(int)Tab::WebApps] = enumerateWebApps();
-    tabData[(int)Tab::Win32Apps] = enumerateWin32Apps();
+    bool tabLoaded[(int)Tab::COUNT] = {};
+
+    auto loadTabData = [](Tab t) -> std::vector<ListItem> {
+        switch (t)
+        {
+        case Tab::Sessions:   return enumerateSessions();
+        case Tab::Apps:       return enumerateApps();
+        case Tab::Containers: return enumerateContainers();
+        case Tab::Serial:     return enumerateSerialPorts();
+        case Tab::SSHHosts:   return enumerateSSHHosts();
+        case Tab::WebApps:    return enumerateWebApps();
+        case Tab::Win32Apps:  return enumerateWin32Apps();
+        default:              return {};
+        }
+    };
+
+    auto tabLabel = [](Tab t) -> const wchar_t* {
+        switch (t)
+        {
+        case Tab::Sessions:   return L"sessions";
+        case Tab::Apps:       return L"apps";
+        case Tab::Containers: return L"containers";
+        case Tab::Serial:     return L"serial ports";
+        case Tab::SSHHosts:   return L"SSH hosts";
+        case Tab::WebApps:    return L"web apps";
+        case Tab::Win32Apps:  return L"Win32 apps";
+        default:              return L"";
+        }
+    };
     // Tab::NewContainer uses input mode, no list
 
     bool running = true;
@@ -1973,6 +2010,22 @@ int wmain()
             }
             else
             {
+                // Lazy-load this tab's data on first visit. Paint a "Loading…"
+                // hint and flush BEFORE the (possibly slow) enumeration so the
+                // user gets immediate feedback instead of a frozen screen.
+                if (!tabLoaded[(int)currentTab])
+                {
+                    renderLoading(tabLabel(currentTab));
+                    renderFooter(currentTab, checkedItems.size(), yoloMode);
+                    _flushall();
+
+                    tabData[(int)currentTab] = loadTabData(currentTab);
+                    tabLoaded[(int)currentTab] = true;
+
+                    clearScreen();
+                    renderTabs(currentTab);
+                }
+
                 const auto& items = tabData[(int)currentTab];
                 if (items.empty())
                     renderEmpty();
