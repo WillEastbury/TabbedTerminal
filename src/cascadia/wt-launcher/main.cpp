@@ -527,6 +527,7 @@ std::vector<ListItem> enumerateSessions()
             std::wstring sessionName;
             std::wstring repository;
             int summaryCount = 0;
+            bool hasMissionControl = false; // mc_session_id present == real steerable session
 
             while (std::getline(wsFile, line))
             {
@@ -551,6 +552,12 @@ std::vector<ListItem> enumerateSessions()
                     if (start != std::wstring::npos)
                         repository = val.substr(start);
                 }
+                else if (line.find(L"mc_session_id:") == 0)
+                {
+                    auto val = line.substr(line.find(L':') + 1);
+                    if (val.find_first_not_of(L" \t") != std::wstring::npos)
+                        hasMissionControl = true;
+                }
                 else if (line.find(L"summary_count:") != std::wstring::npos)
                 {
                     auto val = line.substr(line.find(L':') + 1);
@@ -566,6 +573,16 @@ std::vector<ListItem> enumerateSessions()
             if (clientName != L"github/cli")
                 continue;
 
+            // Skip background-agent sessions. Sub-agent tasks, automated
+            // maintenance runs (e.g. "Apply context_board ...") and one-shot
+            // skill invocations are never registered with mission control, so
+            // they have no mc_session_id, and they never checkpoint, so their
+            // summary_count is 0. Real interactive sessions always have one or
+            // the other (the user did work, or it connected for remote
+            // steering). This is the precise background-agent signature.
+            if (!hasMissionControl && summaryCount == 0)
+                continue;
+
             // Skip sessions with no name and no meaningful interaction
             if (sessionName.empty() && summaryCount < 2)
                 continue;
@@ -574,6 +591,7 @@ std::vector<ListItem> enumerateSessions()
             if (sessionName.find(L"scheduled") != std::wstring::npos ||
                 sessionName.find(L"HEARTBEAT") != std::wstring::npos ||
                 sessionName.find(L"heartbeat") != std::wstring::npos ||
+                sessionName.find(L"Apply context_board") != std::wstring::npos ||
                 sessionName.find(L"run the") == 0 ||
                 sessionName.find(L"Run the") == 0 ||
                 sessionName.find(L"run the update") != std::wstring::npos ||
