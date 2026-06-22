@@ -14,6 +14,9 @@
 #include <vector>
 #include <set>
 #include <algorithm>
+#include <numeric>
+#include <optional>
+#include <execution>
 #include <filesystem>
 #include <fstream>
 #include <sstream>
@@ -481,6 +484,38 @@ std::vector<ListItem> enumerateSerialPorts()
     return items;
 }
 
+// Read a small file with a single raw ReadFile loop. Much cheaper per-file than
+// std::wifstream (no locale/codecvt per character) and uses one OS handle, which
+// keeps the per-open Windows Defender overhead down when scanning hundreds of
+// session folders. FILE_FLAG_SEQUENTIAL_SCAN hints the cache manager.
+static std::string readSmallFileBytes(const std::wstring& path)
+{
+    HANDLE h = CreateFileW(path.c_str(), GENERIC_READ,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        nullptr, OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
+    if (h == INVALID_HANDLE_VALUE)
+        return {};
+    std::string out;
+    char buf[16384];
+    DWORD rd = 0;
+    while (ReadFile(h, buf, sizeof(buf), &rd, nullptr) && rd > 0)
+        out.append(buf, rd);
+    CloseHandle(h);
+    return out;
+}
+
+static std::wstring utf8ToWide(std::string_view s)
+{
+    if (s.empty())
+        return {};
+    int n = MultiByteToWideChar(CP_UTF8, 0, s.data(), (int)s.size(), nullptr, 0);
+    if (n <= 0)
+        return {};
+    std::wstring w(n, L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, s.data(), (int)s.size(), w.data(), n);
+    return w;
+}
+
 std::vector<ListItem> enumerateSessions()
 {
     std::vector<ListItem> items;
@@ -494,160 +529,190 @@ std::vector<ListItem> enumerateSessions()
         fs::path sessionDir = fs::path(userProfile) / L".copilot" / L"session-state";
         free(userProfile);
 
-        if (!fs::exists(sessionDir))
+        std::error_code ec;
+        if (!fs::exists(sessionDir, ec))
             return items;
+
+        // Phase 1: walk the directory once (inherently serial) and record just
+        // the paths + cached mtime. No file contents are read here.
+        struct RawDir
+        {
+            std::wstring id;
+            std::wstring wsPath;
+            std::wstring planPath;
+            fs::file_time_type mtime;
+        };
+        std::vector<RawDir> raw;
+        raw.reserve(512);
+        for (const auto& entry : fs::directory_iterator(sessionDir, ec))
+        {
+            if (!entry.is_directory(ec))
+                continue;
+            RawDir r;
+            r.id = entry.path().filename().wstring();
+            r.wsPath = (entry.path() / L"workspace.yaml").wstring();
+            r.planPath = (entry.path() / L"plan.md").wstring();
+            r.mtime = entry.last_write_time(ec);
+            raw.push_back(std::move(r));
+        }
 
         struct SessionEntry
         {
             ListItem item;
             fs::file_time_type mtime;
         };
+
+        // Phase 2: read + parse every workspace.yaml IN PARALLEL. This is the
+        // hot part: hundreds of independent file opens, each of which may stall
+        // on the disk and on Defender's real-time scan. Doing them serially sums
+        // all that latency; std::execution::par overlaps it across the thread
+        // pool. Each task writes only its own results[] slot (no shared state),
+        // and the body is fully guarded so one bad file can't terminate the run.
+        std::vector<std::optional<SessionEntry>> results(raw.size());
+        std::vector<size_t> idx(raw.size());
+        std::iota(idx.begin(), idx.end(), size_t{ 0 });
+
+        std::for_each(std::execution::par, idx.begin(), idx.end(), [&](size_t i) {
+            try
+            {
+                const RawDir& r = raw[i];
+                std::string content = readSmallFileBytes(r.wsPath);
+                if (content.empty())
+                    return;
+
+                std::string clientName, sessionName, repository;
+                int summaryCount = 0;
+                bool hasMissionControl = false; // mc_session_id present == real steerable session
+
+                size_t pos = 0;
+                const size_t total = content.size();
+                while (pos < total)
+                {
+                    size_t eol = content.find('\n', pos);
+                    if (eol == std::string::npos)
+                        eol = total;
+                    std::string_view line(content.data() + pos, eol - pos);
+                    pos = eol + 1;
+                    if (!line.empty() && line.back() == '\r')
+                        line.remove_suffix(1);
+
+                    auto scalarAfterColon = [&line]() -> std::string {
+                        size_t c = line.find(':');
+                        if (c == std::string_view::npos)
+                            return {};
+                        size_t s = line.find_first_not_of(" \t", c + 1);
+                        if (s == std::string_view::npos)
+                            return {};
+                        return std::string(line.substr(s));
+                    };
+
+                    // Top-level keys are unindented; use prefix matches so that
+                    // e.g. "client_name:" / "user_named:" are not mistaken for
+                    // "name:".
+                    if (line.rfind("client_name:", 0) == 0)
+                        clientName = scalarAfterColon();
+                    else if (line.rfind("name:", 0) == 0)
+                        sessionName = scalarAfterColon();
+                    else if (line.rfind("repository:", 0) == 0)
+                        repository = scalarAfterColon();
+                    else if (line.rfind("mc_session_id:", 0) == 0)
+                    {
+                        if (!scalarAfterColon().empty())
+                            hasMissionControl = true;
+                    }
+                    else if (line.rfind("summary_count:", 0) == 0)
+                    {
+                        try { summaryCount = std::stoi(scalarAfterColon()); } catch (...) {}
+                    }
+                }
+
+                // Only include CLI sessions
+                if (clientName != "github/cli")
+                    return;
+
+                // Skip background-agent sessions. Sub-agent tasks, automated
+                // maintenance runs (e.g. "Apply context_board ...") and one-shot
+                // skill invocations are never registered with mission control, so
+                // they have no mc_session_id, and they never checkpoint, so their
+                // summary_count is 0. Real interactive sessions always have one or
+                // the other (the user did work, or it connected for remote
+                // steering). This is the precise background-agent signature.
+                if (!hasMissionControl && summaryCount == 0)
+                    return;
+
+                // Skip sessions with no name and no meaningful interaction
+                if (sessionName.empty() && summaryCount < 2)
+                    return;
+
+                // Skip sessions that look like scheduled/skill/heartbeat
+                // invocations (all patterns are ASCII, matched on the raw bytes).
+                if (sessionName.find("scheduled") != std::string::npos ||
+                    sessionName.find("HEARTBEAT") != std::string::npos ||
+                    sessionName.find("heartbeat") != std::string::npos ||
+                    sessionName.find("Apply context_board") != std::string::npos ||
+                    sessionName.rfind("run the", 0) == 0 ||
+                    sessionName.rfind("Run the", 0) == 0 ||
+                    sessionName.find("run the update") != std::string::npos ||
+                    sessionName.rfind("Trigger ", 0) == 0 ||
+                    sessionName.size() > 200)
+                    return;
+
+                ListItem li{};
+                li.command = L"copilot --resume=" + r.id;
+
+                // Use session name from workspace.yaml first, then plan.md
+                if (!sessionName.empty() && sessionName != "|-")
+                {
+                    li.name = utf8ToWide(sessionName);
+                }
+                else
+                {
+                    std::string plan = readSmallFileBytes(r.planPath);
+                    if (!plan.empty())
+                    {
+                        size_t eol = plan.find('\n');
+                        std::string firstLine = plan.substr(0, eol == std::string::npos ? plan.size() : eol);
+                        size_t start = firstLine.find_first_not_of("# \t\r");
+                        if (start != std::string::npos)
+                        {
+                            size_t end = firstLine.find_last_not_of("\r");
+                            li.name = utf8ToWide(firstLine.substr(start, end == std::string::npos ? std::string::npos : end - start + 1));
+                        }
+                    }
+                }
+
+                if (li.name.empty())
+                    li.name = L"Session " + r.id.substr(0, 8) + L"...";
+
+                // Truncate long names for display
+                if (li.name.size() > 50)
+                    li.name = li.name.substr(0, 47) + L"...";
+
+                li.detail = repository.empty() ? std::wstring(L"Copilot CLI") : utf8ToWide(repository);
+
+                // Format the cached directory_entry timestamp.
+                auto sctp = std::chrono::time_point_cast<std::chrono::seconds>(
+                    std::chrono::clock_cast<std::chrono::system_clock>(r.mtime));
+                auto timeT = std::chrono::system_clock::to_time_t(sctp);
+                struct tm tmBuf {};
+                localtime_s(&tmBuf, &timeT);
+                wchar_t timeBuf[32];
+                wcsftime(timeBuf, 32, L"%b %d %H:%M", &tmBuf);
+                li.timestamp = timeBuf;
+
+                results[i] = SessionEntry{ std::move(li), r.mtime };
+            }
+            catch (...)
+            {
+            }
+        });
+
+        // Phase 3: collect surviving entries, newest first.
         std::vector<SessionEntry> entries;
-
-        for (const auto& entry : fs::directory_iterator(sessionDir))
-        {
-            if (!entry.is_directory())
-                continue;
-
-            auto id = entry.path().filename().wstring();
-
-            // Must have workspace.yaml
-            auto workspaceFile = entry.path() / L"workspace.yaml";
-            if (!fs::exists(workspaceFile))
-                continue;
-
-            // Read workspace.yaml to check client_name and get session name
-            std::wifstream wsFile(workspaceFile);
-            if (!wsFile.is_open())
-                continue;
-
-            std::wstring wsContent;
-            std::wstring line;
-            std::wstring clientName;
-            std::wstring sessionName;
-            std::wstring repository;
-            int summaryCount = 0;
-            bool hasMissionControl = false; // mc_session_id present == real steerable session
-
-            while (std::getline(wsFile, line))
-            {
-                if (line.find(L"client_name:") != std::wstring::npos)
-                {
-                    auto val = line.substr(line.find(L':') + 1);
-                    auto start = val.find_first_not_of(L" \t");
-                    if (start != std::wstring::npos)
-                        clientName = val.substr(start);
-                }
-                else if (line.find(L"name:") == 0 || line.find(L"name: ") == 0)
-                {
-                    auto val = line.substr(line.find(L':') + 1);
-                    auto start = val.find_first_not_of(L" \t");
-                    if (start != std::wstring::npos)
-                        sessionName = val.substr(start);
-                }
-                else if (line.find(L"repository:") != std::wstring::npos)
-                {
-                    auto val = line.substr(line.find(L':') + 1);
-                    auto start = val.find_first_not_of(L" \t");
-                    if (start != std::wstring::npos)
-                        repository = val.substr(start);
-                }
-                else if (line.find(L"mc_session_id:") == 0)
-                {
-                    auto val = line.substr(line.find(L':') + 1);
-                    if (val.find_first_not_of(L" \t") != std::wstring::npos)
-                        hasMissionControl = true;
-                }
-                else if (line.find(L"summary_count:") != std::wstring::npos)
-                {
-                    auto val = line.substr(line.find(L':') + 1);
-                    auto start = val.find_first_not_of(L" \t");
-                    if (start != std::wstring::npos)
-                    {
-                        try { summaryCount = std::stoi(val.substr(start)); } catch (...) {}
-                    }
-                }
-            }
-
-            // Only include CLI sessions
-            if (clientName != L"github/cli")
-                continue;
-
-            // Skip background-agent sessions. Sub-agent tasks, automated
-            // maintenance runs (e.g. "Apply context_board ...") and one-shot
-            // skill invocations are never registered with mission control, so
-            // they have no mc_session_id, and they never checkpoint, so their
-            // summary_count is 0. Real interactive sessions always have one or
-            // the other (the user did work, or it connected for remote
-            // steering). This is the precise background-agent signature.
-            if (!hasMissionControl && summaryCount == 0)
-                continue;
-
-            // Skip sessions with no name and no meaningful interaction
-            if (sessionName.empty() && summaryCount < 2)
-                continue;
-
-            // Skip sessions that look like scheduled/skill/heartbeat invocations
-            if (sessionName.find(L"scheduled") != std::wstring::npos ||
-                sessionName.find(L"HEARTBEAT") != std::wstring::npos ||
-                sessionName.find(L"heartbeat") != std::wstring::npos ||
-                sessionName.find(L"Apply context_board") != std::wstring::npos ||
-                sessionName.find(L"run the") == 0 ||
-                sessionName.find(L"Run the") == 0 ||
-                sessionName.find(L"run the update") != std::wstring::npos ||
-                sessionName.find(L"Trigger ") == 0 ||
-                sessionName.size() > 200)
-                continue;
-
-            ListItem li{};
-            li.command = L"copilot --resume=" + id;
-
-            // Use session name from workspace.yaml first, then plan.md
-            if (!sessionName.empty() && sessionName != L"|-")
-            {
-                li.name = sessionName;
-            }
-            else
-            {
-                auto planFile = entry.path() / L"plan.md";
-                if (fs::exists(planFile))
-                {
-                    std::wifstream pf(planFile);
-                    std::wstring firstLine;
-                    if (std::getline(pf, firstLine))
-                    {
-                        auto start = firstLine.find_first_not_of(L"# ");
-                        if (start != std::wstring::npos)
-                            li.name = firstLine.substr(start);
-                    }
-                }
-            }
-
-            if (li.name.empty())
-                li.name = L"Session " + id.substr(0, 8) + L"...";
-
-            // Truncate long names for display
-            if (li.name.size() > 50)
-                li.name = li.name.substr(0, 47) + L"...";
-
-            li.detail = repository.empty() ? L"Copilot CLI" : repository;
-
-            // Get timestamp
-            // Use the cached directory_entry timestamp (populated by the
-            // directory walk) instead of fs::last_write_time(path), which does
-            // a second, redundant stat per session folder.
-            auto mtime = entry.last_write_time();
-            auto sctp = std::chrono::time_point_cast<std::chrono::seconds>(
-                std::chrono::clock_cast<std::chrono::system_clock>(mtime));
-            auto timeT = std::chrono::system_clock::to_time_t(sctp);
-            struct tm tmBuf {};
-            localtime_s(&tmBuf, &timeT);
-            wchar_t timeBuf[32];
-            wcsftime(timeBuf, 32, L"%b %d %H:%M", &tmBuf);
-            li.timestamp = timeBuf;
-
-            entries.push_back({ std::move(li), mtime });
-        }
+        entries.reserve(results.size());
+        for (auto& res : results)
+            if (res)
+                entries.push_back(std::move(*res));
 
         std::sort(entries.begin(), entries.end(), [](const auto& a, const auto& b) {
             return a.mtime > b.mtime;
