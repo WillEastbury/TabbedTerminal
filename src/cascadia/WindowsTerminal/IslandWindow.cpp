@@ -150,7 +150,7 @@ void IslandWindow::MakeWindow() noexcept
     // entirely. Weird.
     WINRT_VERIFY(CreateWindowEx(WS_EX_NOREDIRECTIONBITMAP | (_alwaysOnTop ? WS_EX_TOPMOST : 0),
                                 wc.lpszClassName,
-                                L"Windows Terminal",
+                                L"Tabbed Terminal",
                                 WS_OVERLAPPEDWINDOW,
                                 CW_USEDEFAULT,
                                 CW_USEDEFAULT,
