@@ -207,8 +207,8 @@ extends:
                   ob_createvpack_metadata: '$(Build.SourceVersion)'
                   ob_createvpack_topLevelRetries: 0
                   ob_createvpack_failOnStdErr: true
-                  ob_createvpack_taskLogVerbosity: Detailed
-                  ob_createvpack_verbose: true
+                  ob_createvpack_taskLogVerbosity: Normal
+                  ob_createvpack_verbose: false
                   ob_createvpack_vpackdirectory: '$(JobOutputDirectory)\vpack'
                   ob_createvpack_versionAs: string
                   ob_createvpack_version: '$(XES_PACKAGEVERSIONNUMBER)'

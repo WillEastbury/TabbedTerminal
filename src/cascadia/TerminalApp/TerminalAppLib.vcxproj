@@ -168,6 +168,9 @@
       <DependentUpon>TerminalPaneContent.idl</DependentUpon>
     </ClInclude>
     <ClInclude Include="ContainerEnumerator.h" />
+    <ClInclude Include="AgentSessionEnumerator.h" />
+    <ClInclude Include="GitHubCliHelper.h" />
+    <ClInclude Include="PiosClusterHelper.h" />
     <ClInclude Include="SnippetsPaneContent.h">
       <DependentUpon>SnippetsPaneContent.xaml</DependentUpon>
     </ClInclude>

@@ -23,6 +23,8 @@
 #include <io.h>
 #include <fcntl.h>
 
+#include "../TerminalApp/AgentSessionEnumerator.h"
+
 namespace fs = std::filesystem;
 
 // ─── Data Structures ────────────────────────────────────────────────────────
@@ -32,7 +34,9 @@ struct ListItem
     std::wstring name;
     std::wstring detail;
     std::wstring timestamp;
-    std::wstring command; // The command to exec on selection
+    std::wstring command;    // The command to exec on selection
+    std::wstring workingDir; // Optional working directory for CWD=
+    std::wstring yoloFlag;   // Optional auto-approve / YOLO flag
 };
 
 enum class Tab
@@ -377,6 +381,11 @@ std::string runDockerCapture(DockerBackend backend, const std::wstring& args)
 // Global: which backend is active (selected by user if both available)
 static DockerBackend g_activeBackend = DockerBackend::None;
 static bool g_yoloMode = false;
+// Sessions agent filter: 0=All, 1=Grok, 2=Antigravity, 3=OpenCode, 4=Codex, 5=Copilot
+static int g_agentFilter = 0;
+static const wchar_t* g_agentFilterLabels[] = {
+    L"All", L"Grok", L"Agy", L"OpenCode", L"Codex", L"Copilot"
+};
 
 // Serial baud rate selection (cycled with 'B' on the Serial tab)
 static const DWORD g_baudRates[] = { 9600, 19200, 38400, 57600, 115200, 230400, 460800, 921600, 1500000, 2000000, 3000000 };
@@ -519,219 +528,37 @@ static std::wstring utf8ToWide(std::string_view s)
 std::vector<ListItem> enumerateSessions()
 {
     std::vector<ListItem> items;
-    try
+
+    // Add "New Session" option at the top
+    ListItem newSession{};
+    newSession.name = L"\u2795 New Agent Session (create folder in C:\\source\\)";
+    newSession.detail = L"";
+    newSession.timestamp = L"";
+    newSession.command = L"__NEW_SESSION__";
+    items.push_back(std::move(newSession));
+
+    auto all = AgentSessionEnumerator::EnumerateAll();
+    for (auto& s : all)
     {
-        wchar_t* userProfile = nullptr;
-        size_t len = 0;
-        if (_wdupenv_s(&userProfile, &len, L"USERPROFILE") != 0 || !userProfile)
-            return items;
-
-        fs::path sessionDir = fs::path(userProfile) / L".copilot" / L"session-state";
-        free(userProfile);
-
-        std::error_code ec;
-        if (!fs::exists(sessionDir, ec))
-            return items;
-
-        // Phase 1: walk the directory once (inherently serial) and record just
-        // the paths + cached mtime. No file contents are read here.
-        struct RawDir
+        if (g_agentFilter > 0 && static_cast<int>(s.agent) != (g_agentFilter - 1))
         {
-            std::wstring id;
-            std::wstring wsPath;
-            std::wstring planPath;
-            fs::file_time_type mtime;
-        };
-        std::vector<RawDir> raw;
-        raw.reserve(512);
-        for (const auto& entry : fs::directory_iterator(sessionDir, ec))
-        {
-            if (!entry.is_directory(ec))
-                continue;
-            RawDir r;
-            r.id = entry.path().filename().wstring();
-            r.wsPath = (entry.path() / L"workspace.yaml").wstring();
-            r.planPath = (entry.path() / L"plan.md").wstring();
-            r.mtime = entry.last_write_time(ec);
-            raw.push_back(std::move(r));
+            continue;
         }
 
-        struct SessionEntry
+        ListItem li{};
+        li.name = L"[" + s.agentLabel + L"] " + s.title;
+        if (!s.issueHint.empty())
         {
-            ListItem item;
-            fs::file_time_type mtime;
-        };
-
-        // Phase 2: read + parse every workspace.yaml IN PARALLEL. This is the
-        // hot part: hundreds of independent file opens, each of which may stall
-        // on the disk and on Defender's real-time scan. Doing them serially sums
-        // all that latency; std::execution::par overlaps it across the thread
-        // pool. Each task writes only its own results[] slot (no shared state),
-        // and the body is fully guarded so one bad file can't terminate the run.
-        std::vector<std::optional<SessionEntry>> results(raw.size());
-        std::vector<size_t> idx(raw.size());
-        std::iota(idx.begin(), idx.end(), size_t{ 0 });
-
-        std::for_each(std::execution::par, idx.begin(), idx.end(), [&](size_t i) {
-            try
-            {
-                const RawDir& r = raw[i];
-                std::string content = readSmallFileBytes(r.wsPath);
-                if (content.empty())
-                    return;
-
-                std::string clientName, sessionName, repository;
-                int summaryCount = 0;
-                bool hasMissionControl = false; // mc_session_id present == real steerable session
-
-                size_t pos = 0;
-                const size_t total = content.size();
-                while (pos < total)
-                {
-                    size_t eol = content.find('\n', pos);
-                    if (eol == std::string::npos)
-                        eol = total;
-                    std::string_view line(content.data() + pos, eol - pos);
-                    pos = eol + 1;
-                    if (!line.empty() && line.back() == '\r')
-                        line.remove_suffix(1);
-
-                    auto scalarAfterColon = [&line]() -> std::string {
-                        size_t c = line.find(':');
-                        if (c == std::string_view::npos)
-                            return {};
-                        size_t s = line.find_first_not_of(" \t", c + 1);
-                        if (s == std::string_view::npos)
-                            return {};
-                        return std::string(line.substr(s));
-                    };
-
-                    // Top-level keys are unindented; use prefix matches so that
-                    // e.g. "client_name:" / "user_named:" are not mistaken for
-                    // "name:".
-                    if (line.rfind("client_name:", 0) == 0)
-                        clientName = scalarAfterColon();
-                    else if (line.rfind("name:", 0) == 0)
-                        sessionName = scalarAfterColon();
-                    else if (line.rfind("repository:", 0) == 0)
-                        repository = scalarAfterColon();
-                    else if (line.rfind("mc_session_id:", 0) == 0)
-                    {
-                        if (!scalarAfterColon().empty())
-                            hasMissionControl = true;
-                    }
-                    else if (line.rfind("summary_count:", 0) == 0)
-                    {
-                        try { summaryCount = std::stoi(scalarAfterColon()); } catch (...) {}
-                    }
-                }
-
-                // Only include CLI sessions
-                if (clientName != "github/cli")
-                    return;
-
-                // Skip background-agent sessions. Sub-agent tasks, automated
-                // maintenance runs (e.g. "Apply context_board ...") and one-shot
-                // skill invocations are never registered with mission control, so
-                // they have no mc_session_id, and they never checkpoint, so their
-                // summary_count is 0. Real interactive sessions always have one or
-                // the other (the user did work, or it connected for remote
-                // steering). This is the precise background-agent signature.
-                if (!hasMissionControl && summaryCount == 0)
-                    return;
-
-                // Skip sessions with no name and no meaningful interaction
-                if (sessionName.empty() && summaryCount < 2)
-                    return;
-
-                // Skip sessions that look like scheduled/skill/heartbeat
-                // invocations (all patterns are ASCII, matched on the raw bytes).
-                if (sessionName.find("scheduled") != std::string::npos ||
-                    sessionName.find("HEARTBEAT") != std::string::npos ||
-                    sessionName.find("heartbeat") != std::string::npos ||
-                    sessionName.find("Apply context_board") != std::string::npos ||
-                    sessionName.rfind("run the", 0) == 0 ||
-                    sessionName.rfind("Run the", 0) == 0 ||
-                    sessionName.find("run the update") != std::string::npos ||
-                    sessionName.rfind("Trigger ", 0) == 0 ||
-                    sessionName.size() > 200)
-                    return;
-
-                ListItem li{};
-                li.command = L"copilot --resume=" + r.id;
-
-                // Use session name from workspace.yaml first, then plan.md
-                if (!sessionName.empty() && sessionName != "|-")
-                {
-                    li.name = utf8ToWide(sessionName);
-                }
-                else
-                {
-                    std::string plan = readSmallFileBytes(r.planPath);
-                    if (!plan.empty())
-                    {
-                        size_t eol = plan.find('\n');
-                        std::string firstLine = plan.substr(0, eol == std::string::npos ? plan.size() : eol);
-                        size_t start = firstLine.find_first_not_of("# \t\r");
-                        if (start != std::string::npos)
-                        {
-                            size_t end = firstLine.find_last_not_of("\r");
-                            li.name = utf8ToWide(firstLine.substr(start, end == std::string::npos ? std::string::npos : end - start + 1));
-                        }
-                    }
-                }
-
-                if (li.name.empty())
-                    li.name = L"Session " + r.id.substr(0, 8) + L"...";
-
-                // Truncate long names for display
-                if (li.name.size() > 50)
-                    li.name = li.name.substr(0, 47) + L"...";
-
-                li.detail = repository.empty() ? std::wstring(L"Copilot CLI") : utf8ToWide(repository);
-
-                // Format the cached directory_entry timestamp.
-                auto sctp = std::chrono::time_point_cast<std::chrono::seconds>(
-                    std::chrono::clock_cast<std::chrono::system_clock>(r.mtime));
-                auto timeT = std::chrono::system_clock::to_time_t(sctp);
-                struct tm tmBuf {};
-                localtime_s(&tmBuf, &timeT);
-                wchar_t timeBuf[32];
-                wcsftime(timeBuf, 32, L"%b %d %H:%M", &tmBuf);
-                li.timestamp = timeBuf;
-
-                results[i] = SessionEntry{ std::move(li), r.mtime };
-            }
-            catch (...)
-            {
-            }
-        });
-
-        // Phase 3: collect surviving entries, newest first.
-        std::vector<SessionEntry> entries;
-        entries.reserve(results.size());
-        for (auto& res : results)
-            if (res)
-                entries.push_back(std::move(*res));
-
-        std::sort(entries.begin(), entries.end(), [](const auto& a, const auto& b) {
-            return a.mtime > b.mtime;
-        });
-
-        // Add "New Session" option at the top
-        ListItem newSession{};
-        newSession.name = L"\u2795 New Copilot Session (create folder in C:\\source\\)";
-        newSession.detail = L"";
-        newSession.timestamp = L"";
-        newSession.command = L"__NEW_SESSION__";
-        items.push_back(std::move(newSession));
-
-        for (auto& e : entries)
-            items.push_back(std::move(e.item));
+            li.name += L" (" + s.issueHint + L")";
+        }
+        li.detail = !s.repoOrFolder.empty() ? s.repoOrFolder : s.agentShort;
+        li.timestamp = s.updatedDisplay;
+        li.command = s.resumeCommand;
+        li.workingDir = s.workingDir;
+        li.yoloFlag = s.yoloFlag;
+        items.push_back(std::move(li));
     }
-    catch (...)
-    {
-    }
+
     return items;
 }
 
@@ -739,23 +566,28 @@ std::vector<ListItem> enumerateApps()
 {
     std::vector<ListItem> items;
 
-    // Common shells / apps
+    // Common shells / agent CLIs / apps
     struct AppDef
     {
         const wchar_t* name;
         const wchar_t* cmd;
         const wchar_t* detail;
+        const wchar_t* yoloFlag;
     };
     static const AppDef apps[] = {
-        { L"PowerShell", L"pwsh.exe", L"PowerShell 7+" },
-        { L"Windows PowerShell", L"powershell.exe", L"PowerShell 5.1" },
-        { L"Command Prompt", L"cmd.exe", L"Classic CMD" },
-        { L"Serial Console", L"C:\\source\\serial-terminal\\bin\\Release\\net10.0\\win-x64\\native\\serial-terminal.exe", L"Serial Terminal" },
-        { L"Git Bash", L"C:\\Program Files\\Git\\bin\\bash.exe", L"Git for Windows" },
-        { L"WSL (Default)", L"wsl.exe", L"Windows Subsystem for Linux" },
-        { L"GitHub Copilot CLI", L"copilot", L"Copilot in the CLI" },
-        { L"Python", L"python.exe", L"Python REPL" },
-        { L"Node.js", L"node.exe", L"Node.js REPL" },
+        { L"Grok Build CLI", L"grok", L"xAI Grok Build CLI", L"--always-approve" },
+        { L"Antigravity CLI", L"agy", L"Google Antigravity CLI", L"--dangerously-skip-permissions" },
+        { L"OpenCode CLI", L"opencode", L"OpenCode CLI", L"--auto" },
+        { L"Codex CLI", L"codex", L"OpenAI Codex CLI", L"--dangerously-bypass-approvals-and-sandbox" },
+        { L"GitHub Copilot CLI", L"copilot", L"Copilot in the CLI", L"--yolo" },
+        { L"PowerShell", L"pwsh.exe", L"PowerShell 7+", L"" },
+        { L"Windows PowerShell", L"powershell.exe", L"PowerShell 5.1", L"" },
+        { L"Command Prompt", L"cmd.exe", L"Classic CMD", L"" },
+        { L"Serial Console", L"C:\\source\\serial-terminal\\bin\\Release\\net10.0\\win-x64\\native\\serial-terminal.exe", L"Serial Terminal", L"" },
+        { L"Git Bash", L"C:\\Program Files\\Git\\bin\\bash.exe", L"Git for Windows", L"" },
+        { L"WSL (Default)", L"wsl.exe", L"Windows Subsystem for Linux", L"" },
+        { L"Python", L"python.exe", L"Python REPL", L"" },
+        { L"Node.js", L"node.exe", L"Node.js REPL", L"" },
     };
 
     for (const auto& app : apps)
@@ -767,7 +599,12 @@ std::vector<ListItem> enumerateApps()
             if (!fs::exists(cmd))
                 continue;
         }
-        items.push_back({ app.name, app.detail, L"", cmd });
+        ListItem li{};
+        li.name = app.name;
+        li.detail = app.detail;
+        li.command = cmd;
+        li.yoloFlag = app.yoloFlag;
+        items.push_back(std::move(li));
     }
 
     return items;
@@ -1340,6 +1177,14 @@ void renderFooter(Tab currentTab, size_t checkedCount, bool yolo)
         else
             wprintf(L" [\u2191\u2193] Nav  [Space] Multi-select  [Enter] Launch");
 
+        if (currentTab == Tab::Sessions)
+        {
+            wprintf(L"  [F] Agent: ");
+            setColorYellow();
+            wprintf(L"%ls", g_agentFilterLabels[g_agentFilter]);
+            setColorDimCyan();
+        }
+
         if (currentTab == Tab::SSHHosts || currentTab == Tab::WebApps)
             wprintf(L"  [D] Delete");
 
@@ -1784,15 +1629,18 @@ std::wstring getLauncherCmdFilePath()
     return path;
 }
 
-int requestLaunch(const std::wstring& commandLine, const std::wstring& workingDir = L"")
+int requestLaunch(const std::wstring& commandLine, const std::wstring& workingDir = L"", const std::wstring& yoloFlag = L"")
 {
     restoreConsole();
 
     auto cmdFile = getLauncherCmdFilePath();
 
-    // Append --yolo to copilot commands if YOLO mode is active
     std::wstring finalCmd = commandLine;
-    if (g_yoloMode && (finalCmd.find(L"copilot") != std::wstring::npos))
+    if (g_yoloMode && !yoloFlag.empty())
+    {
+        finalCmd += L" " + yoloFlag;
+    }
+    else if (g_yoloMode && (finalCmd.find(L"copilot") != std::wstring::npos))
     {
         finalCmd += L" --yolo";
     }
@@ -1816,14 +1664,14 @@ int requestLaunch(const std::wstring& commandLine, const std::wstring& workingDi
     return EXIT_CODE_RELAUNCH;
 }
 
-int launchInDir(const std::wstring& commandLine, const std::wstring& workingDir)
+int launchInDir(const std::wstring& commandLine, const std::wstring& workingDir, const std::wstring& yoloFlag = L"")
 {
-    return requestLaunch(commandLine, workingDir);
+    return requestLaunch(commandLine, workingDir, yoloFlag);
 }
 
-int launchAndWait(const std::wstring& commandLine)
+int launchAndWait(const std::wstring& commandLine, const std::wstring& yoloFlag = L"")
 {
-    return requestLaunch(commandLine);
+    return requestLaunch(commandLine, L"", yoloFlag);
 }
 
 // ─── Interactive Config Editors ─────────────────────────────────────────────
@@ -2228,11 +2076,21 @@ int wmain()
                     for (int idx : checkedItems)
                     {
                         if (idx >= (int)items.size()) continue;
-                        auto cmd = items[idx].command;
+                        const auto& item = items[idx];
+                        auto cmd = item.command;
                         if (cmd.find(L"__") == 0) continue;
-                        if (yoloMode && cmd.find(L"copilot") != std::wstring::npos)
+                        if (yoloMode && !item.yoloFlag.empty())
+                            cmd += L" " + item.yoloFlag;
+                        else if (yoloMode && cmd.find(L"copilot") != std::wstring::npos)
                             cmd += L" --yolo";
-                        outFile << cmd << std::endl;
+                        if (!item.workingDir.empty() && cmd.find(L"WEB:") != 0 && cmd.find(L"REPARENT:") != 0)
+                        {
+                            outFile << L"cd /d \"" << item.workingDir << L"\" && " << cmd << std::endl;
+                        }
+                        else
+                        {
+                            outFile << cmd << std::endl;
+                        }
                     }
                     outFile.close();
                 }
@@ -2305,7 +2163,8 @@ int wmain()
                         break;
                     }
                     g_yoloMode = yoloMode;
-                    return launchAndWait(cmd);
+                    const auto& sel = items[selectedIndex];
+                    return requestLaunch(cmd, sel.workingDir, sel.yoloFlag);
                 }
             }
             break;
@@ -2368,6 +2227,16 @@ int wmain()
                             selectedIndex = std::max(0, (int)tabData[(int)Tab::WebApps].size() - 1);
                         needsRedraw = true;
                     }
+                }
+                // F cycles agent filter on Sessions tab
+                else if ((key.ch == L'f' || key.ch == L'F') && currentTab == Tab::Sessions)
+                {
+                    g_agentFilter = (g_agentFilter + 1) % 6;
+                    tabData[(int)Tab::Sessions] = enumerateSessions();
+                    checkedItems.clear();
+                    selectedIndex = 0;
+                    scrollOffset = 0;
+                    needsRedraw = true;
                 }
                 // R refreshes the current tab
                 else if (key.ch == L'r' || key.ch == L'R')

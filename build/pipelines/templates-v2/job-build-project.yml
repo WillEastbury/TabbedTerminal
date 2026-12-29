@@ -337,7 +337,7 @@ jobs:
         BuildDropPath: '$(Terminal.BinDir)'
         OutputPath: 'output.json'
         ValidateSignature: true
-        Verbosity: 'Verbose'
+        Verbosity: 'Normal'
 
   - ${{ if eq(parameters.publishArtifacts, true) }}:
     - publish: $(Terminal.BinDir)

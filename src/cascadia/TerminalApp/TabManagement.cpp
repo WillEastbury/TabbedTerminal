@@ -1066,11 +1066,9 @@ namespace winrt::TerminalApp::implementation
                 _UpdatedSelectedTab(tab);
 
                 // Sync the vertical tab sidebar selection
-                if (!_syncingTabSelection && _verticalTabListView)
+                if (!_syncingTabSelection)
                 {
-                    _syncingTabSelection = true;
-                    _verticalTabListView.SelectedIndex(selectedIndex);
-                    _syncingTabSelection = false;
+                    _SyncVerticalTabSelection();
                 }
             }
         }
@@ -1135,17 +1133,8 @@ namespace winrt::TerminalApp::implementation
             _tabView.TabItems().InsertAt(newTabIndex, tabViewItem);
             _tabView.SelectedItem(tabViewItem);
 
-            // Sync vertical tab sidebar: remove from old position, re-insert at new
-            if (_verticalTabListView)
-            {
-                auto vertItems = _verticalTabListView.Items();
-                auto vertItem = vertItems.GetAt(currentTabIndex);
-                vertItems.RemoveAt(currentTabIndex);
-                vertItems.InsertAt(newTabIndex, vertItem);
-                _syncingTabSelection = true;
-                _verticalTabListView.SelectedIndex(gsl::narrow_cast<int32_t>(newTabIndex));
-                _syncingTabSelection = false;
-            }
+            // Sync vertical tab sidebar grouping/order
+            _RebuildVerticalTabSidebar();
 
             if (auto autoPeer = Automation::Peers::FrameworkElementAutomationPeer::FromElement(*this))
             {

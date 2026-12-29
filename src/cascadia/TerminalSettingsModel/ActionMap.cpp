@@ -122,6 +122,7 @@ namespace winrt::Microsoft::Terminal::Settings::Model::implementation
                 { ShortcutAction::QuakeMode, USES_RESOURCE(L"QuakeModeCommandKey") },
                 { ShortcutAction::Quit, USES_RESOURCE(L"QuitCommandKey") },
                 { ShortcutAction::RenameTab, USES_RESOURCE(L"ResetTabNameCommandKey") },
+                { ShortcutAction::SetTabMetadata, USES_RESOURCE(L"SetTabMetadataCommandKey") },
                 { ShortcutAction::RenameWindow, USES_RESOURCE(L"ResetWindowNameCommandKey") },
                 { ShortcutAction::ResetFontSize, USES_RESOURCE(L"ResetFontSizeCommandKey") },
                 { ShortcutAction::RestartConnection, USES_RESOURCE(L"RestartConnectionKey") },
@@ -235,6 +236,8 @@ namespace winrt::Microsoft::Terminal::Settings::Model::implementation
             return winrt::make<PrevTabArgs>();
         case Model::ShortcutAction::RenameTab:
             return winrt::make<RenameTabArgs>();
+        case Model::ShortcutAction::SetTabMetadata:
+            return winrt::make<SetTabMetadataArgs>();
         case Model::ShortcutAction::RenameWindow:
             return winrt::make<RenameWindowArgs>();
         case Model::ShortcutAction::ResizePane:

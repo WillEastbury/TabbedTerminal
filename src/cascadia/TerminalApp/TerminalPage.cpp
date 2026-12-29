@@ -13,6 +13,12 @@
 
 #include <fstream>
 #include <filesystem>
+#include <thread>
+#include <algorithm>
+#include <cwctype>
+#include <climits>
+#include <map>
+#include <sstream>
 
 #include "../../types/inc/ColorFix.hpp"
 #include "../../types/inc/utils.hpp"
@@ -333,6 +339,58 @@ namespace winrt::TerminalApp::implementation
         _verticalTabListView = this->VerticalTabListView();
         _rearranging = false;
 
+        _LoadSidebarPreferences();
+        _initializingSidebarControls = true;
+        if (auto groupCombo = this->SidebarGroupByCombo())
+        {
+            groupCombo.SelectedIndex(static_cast<int>(_sidebarGroupMode));
+        }
+        if (auto sortCombo = this->SidebarSortByCombo())
+        {
+            sortCombo.SelectedIndex(static_cast<int>(_sidebarSortMode));
+        }
+        _initializingSidebarControls = false;
+        _UpdateSidebarModeUI();
+
+        if (auto chatBtn = this->ChatGptButton())
+        {
+            auto weakThis = get_weak();
+            auto menu = WUX::Controls::MenuFlyout();
+
+            auto addChatMenuItem = [&menu](const wchar_t* text, const wchar_t* glyph, std::function<void()> onClick) {
+                auto mi = WUX::Controls::MenuFlyoutItem();
+                mi.Text(text);
+                WUX::Controls::FontIcon ic;
+                ic.FontFamily(WUX::Media::FontFamily{ L"Segoe Fluent Icons, Segoe MDL2 Assets" });
+                ic.Glyph(glyph);
+                mi.Icon(ic);
+                mi.Click([onClick = std::move(onClick)](auto&&, auto&&) { onClick(); });
+                menu.Items().Append(mi);
+            };
+
+            addChatMenuItem(L"New ChatGPT Prompt...", L"\xE8BD", [weakThis]() {
+                if (auto p = weakThis.get()) p->_ShowChatGptPromptOverlay();
+            });
+            addChatMenuItem(L"Open chatgpt.com (Tab)", L"\xE774", [weakThis]() {
+                if (auto p = weakThis.get()) p->_OpenChatGptTab();
+            });
+            addChatMenuItem(L"Open chatgpt.com (External Browser)", L"\xE8A7", [weakThis]() {
+                if (auto p = weakThis.get()) p->_OpenExternalBrowser(L"https://chatgpt.com/");
+            });
+            addChatMenuItem(L"Configure Prompt Templates...", L"\xE70F", [weakThis]() {
+                if (auto p = weakThis.get()) p->_ShowChatGptTemplatesOverlay();
+            });
+            menu.Items().Append(WUX::Controls::MenuFlyoutSeparator());
+            addChatMenuItem(L"Chat about all open issues", L"\xE946", [weakThis]() {
+                if (auto p = weakThis.get()) p->_ChatAboutAllOpenIssues();
+            });
+            addChatMenuItem(L"Chat about unmerged PRs", L"\xE8F1", [weakThis]() {
+                if (auto p = weakThis.get()) p->_ChatAboutUnmergedPrs();
+            });
+
+            chatBtn.ContextFlyout(menu);
+        }
+
         const auto canDragDrop = CanDragDrop();
 
         _tabView.CanReorderTabs(canDragDrop);
@@ -345,6 +403,11 @@ namespace winrt::TerminalApp::implementation
 
         // Apply the tab position setting (top/left/right)
         _ApplyTabPosition();
+
+        _ScheduleStartupTelemetrySettle();
+
+        _LoadQuickPrompts();
+        _RebuildQuickPromptBar();
 
         _updateThemeColors();
 
@@ -2381,12 +2444,455 @@ namespace winrt::TerminalApp::implementation
 
         std::vector<ActionAndArgs> actions;
 
+        auto normalizeAgentShortForPersist = [](std::wstring_view raw) -> std::wstring {
+            const auto lower = AgentSessionEnumerator::detail::ToLowerW(raw);
+            if (lower == L"grok" || lower.find(L"grok") != std::wstring::npos) return L"grok";
+            if (lower == L"agy" || lower.find(L"antigravity") != std::wstring::npos) return L"agy";
+            if (lower == L"opencode" || lower.find(L"opencode") != std::wstring::npos) return L"opencode";
+            if (lower == L"codex" || lower.find(L"codex") != std::wstring::npos) return L"codex";
+            if (lower == L"copilot" || lower.find(L"copilot") != std::wstring::npos) return L"copilot";
+            if (lower == L"claude" || lower.find(L"claude") != std::wstring::npos) return L"claude";
+            return {};
+        };
+
+        auto getTabProcessStartEpoch = [](const implementation::Tab& tabImpl) -> int64_t {
+            if (const auto pane = tabImpl.GetActivePane())
+            {
+                if (const auto control = pane->GetTerminalControl())
+                {
+                    if (const auto conn = control.Connection())
+                    {
+                        if (const auto pty = conn.try_as<winrt::Microsoft::Terminal::TerminalConnection::ConptyConnection>())
+                        {
+                            const uint64_t procHandle = pty.RootProcessHandle();
+                            if (procHandle != 0)
+                            {
+                                FILETIME ftCreate{}, ftExit{}, ftKernel{}, ftUser{};
+                                if (GetProcessTimes(reinterpret_cast<HANDLE>(procHandle), &ftCreate, &ftExit, &ftKernel, &ftUser))
+                                {
+                                    ULARGE_INTEGER ui{};
+                                    ui.LowPart = ftCreate.dwLowDateTime;
+                                    ui.HighPart = ftCreate.dwHighDateTime;
+                                    constexpr uint64_t kWindowsToUnixEpoch100ns = 116444736000000000ULL;
+                                    if (ui.QuadPart > kWindowsToUnixEpoch100ns)
+                                    {
+                                        return static_cast<int64_t>((ui.QuadPart - kWindowsToUnixEpoch100ns) / 10000000ULL);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            return 0;
+        };
+
+        auto isGenericAgentTitle = [](std::wstring_view t) -> bool {
+            const auto low = AgentSessionEnumerator::detail::ToLowerW(AgentSessionEnumerator::detail::TrimW(t));
+            return low.empty() ||
+                   low == L"grok" || low == L"antigravity" || low == L"agy" ||
+                   low == L"opencode" || low == L"codex" || low == L"copilot" ||
+                   low == L"copilot cli" || low == L"windows powershell" ||
+                   low == L"command prompt" || low == L"powershell" || low == L"pwsh";
+        };
+
+        struct PersistTabEntry
+        {
+            implementation::Tab* tab{ nullptr };
+            std::vector<ActionAndArgs> tabActions;
+            NewTerminalArgs newTermArgs{ nullptr };
+            std::wstring agentShort;
+            std::wstring existingCmd;
+            std::wstring explicitSessionId;
+            bool yolo{ false };
+        };
+
+        std::vector<PersistTabEntry> entries;
+        entries.reserve(_tabs.Size());
+        std::unordered_set<std::wstring> claimedSessionIds;
+        bool needEnumerateSessions = false;
+
         for (auto tab : _tabs)
         {
             auto t = winrt::get_self<implementation::Tab>(tab);
-            auto tabActions = t->BuildStartupActions(BuildStartupKind::Persist);
-            actions.insert(actions.end(), std::make_move_iterator(tabActions.begin()), std::make_move_iterator(tabActions.end()));
+            PersistTabEntry entry{};
+            entry.tab = t;
+            entry.tabActions = t->BuildStartupActions(BuildStartupKind::Persist);
+
+            if (!entry.tabActions.empty() && entry.tabActions.front().Action() == ShortcutAction::NewTab)
+            {
+                if (const auto ntArgs = entry.tabActions.front().Args().try_as<NewTabArgs>())
+                {
+                    if (const auto termArgs = ntArgs.ContentArgs().try_as<NewTerminalArgs>())
+                    {
+                        entry.newTermArgs = termArgs;
+                        entry.existingCmd = std::wstring{ termArgs.Commandline() };
+                        entry.agentShort = t->GetBoundAgentShort();
+                        if (entry.agentShort.empty())
+                        {
+                            entry.agentShort = normalizeAgentShortForPersist(t->GetEffectiveAgentCommand());
+                        }
+                        if (entry.agentShort.empty())
+                        {
+                            entry.agentShort = normalizeAgentShortForPersist(entry.existingCmd);
+                        }
+
+                        if (!entry.agentShort.empty())
+                        {
+                            entry.yolo = !t->GetBoundSessionId().empty()
+                                             ? t->GetBoundSessionYolo()
+                                             : AgentSessionEnumerator::DetectYoloFlag(entry.existingCmd);
+
+                            if (!t->GetBoundSessionId().empty())
+                            {
+                                const auto idLow = AgentSessionEnumerator::detail::ToLowerW(t->GetBoundSessionId());
+                                if (claimedSessionIds.find(idLow) == claimedSessionIds.end())
+                                {
+                                    entry.explicitSessionId = t->GetBoundSessionId();
+                                    claimedSessionIds.insert(idLow);
+                                    needEnumerateSessions = true;
+                                }
+                                else
+                                {
+                                    // Duplicate bound ID across tabs — clear and re-match distinctly
+                                    needEnumerateSessions = true;
+                                }
+                            }
+                            else
+                            {
+                                const auto extracted = AgentSessionEnumerator::ExtractSessionIdFromCommandline(entry.agentShort, entry.existingCmd);
+                                const auto idLow = AgentSessionEnumerator::detail::ToLowerW(extracted);
+                                if (!extracted.empty() && claimedSessionIds.find(idLow) == claimedSessionIds.end())
+                                {
+                                    entry.explicitSessionId = extracted;
+                                    claimedSessionIds.insert(idLow);
+                                    needEnumerateSessions = true;
+                                }
+                                else
+                                {
+                                    needEnumerateSessions = true;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            entries.push_back(std::move(entry));
         }
+
+        std::vector<AgentSessionEnumerator::AgentSessionInfo> allSessions;
+        if (needEnumerateSessions)
+        {
+            allSessions = AgentSessionEnumerator::EnumerateAll();
+        }
+
+        auto dirExists = [](std::wstring_view raw) -> std::wstring {
+            const std::wstring cleaned = AgentSessionEnumerator::detail::CleanPath(raw);
+            if (cleaned.empty())
+            {
+                return {};
+            }
+            std::error_code ec;
+            return std::filesystem::exists(cleaned, ec) ? cleaned : std::wstring{};
+        };
+
+        auto resolveBestWorkingDir = [&](const PersistTabEntry& entry, std::wstring_view sessionDbDir) -> std::wstring {
+            if (entry.tab)
+            {
+                if (auto ov = dirExists(entry.tab->GetWorkingFolderOverride()); !ov.empty())
+                {
+                    return ov;
+                }
+                if (const auto ctrl = entry.tab->GetActiveTerminalControl())
+                {
+                    if (auto live = dirExists(ctrl.WorkingDirectory()); !live.empty())
+                    {
+                        return live;
+                    }
+                }
+            }
+            if (auto sdb = dirExists(sessionDbDir); !sdb.empty())
+            {
+                if (AgentSessionEnumerator::ReadGitCheckoutInfo(sdb).isWorktree)
+                {
+                    return sdb;
+                }
+            }
+            if (entry.tab)
+            {
+                if (auto liveWt = dirExists(entry.tab->GetLiveWorkingFolder()); !liveWt.empty())
+                {
+                    if (AgentSessionEnumerator::ReadGitCheckoutInfo(liveWt).isWorktree)
+                    {
+                        return liveWt;
+                    }
+                }
+                const std::wstring issue{ entry.tab->GetWorkingIssue() };
+                if (!issue.empty())
+                {
+                    std::wstring base = dirExists(sessionDbDir);
+                    if (base.empty()) base = dirExists(entry.tab->GetLiveWorkingFolder());
+                    if (base.empty()) base = dirExists(entry.tab->GetEffectiveWorkingFolder());
+                    if (base.empty()) base = dirExists(AgentSessionEnumerator::ExtractBatCdDirectory(entry.existingCmd));
+                    if (!base.empty())
+                    {
+                        if (auto wt = dirExists(AgentSessionEnumerator::FindWorktreeForIssue(base, issue)); !wt.empty())
+                        {
+                            return wt;
+                        }
+                    }
+                }
+            }
+            if (auto sdb = dirExists(sessionDbDir); !sdb.empty()) return sdb;
+            if (auto bat = dirExists(AgentSessionEnumerator::ExtractBatCdDirectory(entry.existingCmd)); !bat.empty()) return bat;
+            if (entry.tab)
+            {
+                if (auto eff = dirExists(entry.tab->GetEffectiveWorkingFolder()); !eff.empty()) return eff;
+            }
+            return dirExists(entry.newTermArgs ? std::wstring_view{ entry.newTermArgs.StartingDirectory() } : std::wstring_view{});
+        };
+
+        for (auto& entry : entries)
+        {
+            if (entry.tab)
+            {
+                if (!entry.tab->IsManagedAgent())
+                {
+                    // Managed console-launched model: leave unmanaged/ad-hoc tabs untouched
+                    continue;
+                }
+                entry.agentShort = entry.tab->GetBoundAgentShort();
+                if (entry.agentShort.empty())
+                {
+                    entry.agentShort = normalizeAgentShortForPersist(entry.tab->GetEffectiveAgentCommand());
+                }
+                if (entry.agentShort.empty())
+                {
+                    entry.agentShort = normalizeAgentShortForPersist(entry.existingCmd);
+                }
+            }
+            if (entry.newTermArgs && !entry.agentShort.empty())
+            {
+                const auto tabIssue = entry.tab ? AgentSessionEnumerator::detail::ToLowerW(entry.tab->GetWorkingIssue()) : std::wstring{};
+                const auto tabCustomTitle = entry.tab ? std::wstring{ entry.tab->GetTabText() } : std::wstring{};
+                const auto tabTitle = entry.tab ? std::wstring{ entry.tab->Title() } : std::wstring{};
+
+                auto titleMatchesSession = [&](std::wstring_view rawTabTitle, std::wstring_view sessionTitleLow) -> bool {
+                    if (isGenericAgentTitle(rawTabTitle) || sessionTitleLow.empty())
+                    {
+                        return false;
+                    }
+                    const auto norm = AgentSessionEnumerator::detail::ToLowerW(
+                        AgentSessionEnumerator::NormalizeLiveAgentTitle(rawTabTitle));
+                    return norm.size() >= 4 &&
+                           (sessionTitleLow.find(norm) != std::wstring::npos ||
+                            norm.find(sessionTitleLow) != std::wstring::npos);
+                };
+
+                // If the user switched sessions inside OpenCode/Grok/etc., re-bind when live title/issue clearly matches another unclaimed session
+                if (!entry.explicitSessionId.empty() && !allSessions.empty())
+                {
+                    const auto curLow = AgentSessionEnumerator::detail::ToLowerW(entry.explicitSessionId);
+                    bool curMatches = false;
+                    for (const auto& s : allSessions)
+                    {
+                        if (AgentSessionEnumerator::detail::ToLowerW(s.id) == curLow)
+                        {
+                            const auto sTitleLow = AgentSessionEnumerator::detail::ToLowerW(s.title);
+                            const auto sIssueLow = AgentSessionEnumerator::detail::ToLowerW(s.issueHint);
+                            if ((!tabIssue.empty() && (sIssueLow == tabIssue || sTitleLow.find(tabIssue) != std::wstring::npos)) ||
+                                titleMatchesSession(tabCustomTitle, sTitleLow) ||
+                                titleMatchesSession(tabTitle, sTitleLow))
+                            {
+                                curMatches = true;
+                            }
+                            break;
+                        }
+                    }
+                    if (!curMatches)
+                    {
+                        for (const auto& s : allSessions)
+                        {
+                            if (AgentSessionEnumerator::detail::ToLowerW(s.agentShort) != entry.agentShort) continue;
+                            const auto candLow = AgentSessionEnumerator::detail::ToLowerW(s.id);
+                            if (candLow == curLow || claimedSessionIds.find(candLow) != claimedSessionIds.end()) continue;
+                            const auto sTitleLow = AgentSessionEnumerator::detail::ToLowerW(s.title);
+                            const auto sIssueLow = AgentSessionEnumerator::detail::ToLowerW(s.issueHint);
+                            if ((!tabIssue.empty() && (sIssueLow == tabIssue || sTitleLow.find(tabIssue) != std::wstring::npos)) ||
+                                titleMatchesSession(tabCustomTitle, sTitleLow) ||
+                                titleMatchesSession(tabTitle, sTitleLow))
+                            {
+                                claimedSessionIds.erase(curLow);
+                                claimedSessionIds.insert(candLow);
+                                entry.explicitSessionId = s.id;
+                                if (entry.tab)
+                                {
+                                    entry.tab->SetBoundAgentSession(entry.agentShort, s.id, entry.yolo);
+                                }
+                                break;
+                            }
+                        }
+                    }
+                }
+
+                if (!entry.explicitSessionId.empty())
+                {
+                    std::wstring sessDir;
+                    const auto curLow = AgentSessionEnumerator::detail::ToLowerW(entry.explicitSessionId);
+                    for (const auto& s : allSessions)
+                    {
+                        if (AgentSessionEnumerator::detail::ToLowerW(s.id) == curLow)
+                        {
+                            sessDir = AgentSessionEnumerator::detail::CleanPath(s.workingDir);
+                            break;
+                        }
+                    }
+                    const std::wstring finalDir = resolveBestWorkingDir(entry, sessDir);
+                    if (const auto resumeCmd = AgentSessionEnumerator::BuildResumeCommand(entry.agentShort, entry.explicitSessionId, entry.yolo, finalDir);
+                        !resumeCmd.empty())
+                    {
+                        entry.newTermArgs.Commandline(winrt::hstring{ resumeCmd });
+                    }
+                    if (!finalDir.empty())
+                    {
+                        entry.newTermArgs.StartingDirectory(winrt::hstring{ finalDir });
+                    }
+                }
+                else
+                {
+                    std::wstring effFolder = AgentSessionEnumerator::detail::CleanPath(entry.newTermArgs.StartingDirectory());
+                    if (effFolder.empty() && entry.tab)
+                    {
+                        effFolder = AgentSessionEnumerator::detail::CleanPath(entry.tab->GetEffectiveWorkingFolder());
+                    }
+                    if (effFolder.empty())
+                    {
+                        effFolder = AgentSessionEnumerator::ExtractBatCdDirectory(entry.existingCmd);
+                    }
+                    else if (const auto batDir = AgentSessionEnumerator::ExtractBatCdDirectory(entry.existingCmd); !batDir.empty())
+                    {
+                        effFolder = batDir;
+                    }
+
+                    const auto effFolderLower = AgentSessionEnumerator::detail::ToLowerW(effFolder);
+                    const auto effLeafLower = AgentSessionEnumerator::detail::ToLowerW(AgentSessionEnumerator::detail::ShortFolderName(effFolder));
+                    const int64_t procStartEpoch = entry.tab ? getTabProcessStartEpoch(*entry.tab) : 0;
+
+                    int bestScore = -1;
+                    size_t bestIdx = allSessions.size();
+
+                    for (size_t i = 0; i < allSessions.size(); ++i)
+                    {
+                        const auto& s = allSessions[i];
+                        if (AgentSessionEnumerator::detail::ToLowerW(s.agentShort) != entry.agentShort)
+                        {
+                            continue;
+                        }
+                        const auto idLower = AgentSessionEnumerator::detail::ToLowerW(s.id);
+                        if (claimedSessionIds.find(idLower) != claimedSessionIds.end())
+                        {
+                            continue;
+                        }
+
+                        int score = 0;
+                        const auto sTitleLower = AgentSessionEnumerator::detail::ToLowerW(s.title);
+                        const auto sIssueLower = AgentSessionEnumerator::detail::ToLowerW(s.issueHint);
+                        const auto sDirLower = AgentSessionEnumerator::detail::ToLowerW(AgentSessionEnumerator::detail::CleanPath(s.workingDir));
+                        const auto sSrcWsLower = AgentSessionEnumerator::detail::ToLowerW(AgentSessionEnumerator::detail::CleanPath(s.sourceWorkspaceDir));
+                        const auto sLeafLower = AgentSessionEnumerator::detail::ToLowerW(AgentSessionEnumerator::detail::ShortFolderName(s.workingDir));
+
+                        if (!tabIssue.empty() &&
+                            ((!sIssueLower.empty() && sIssueLower == tabIssue) ||
+                             sTitleLower.find(tabIssue) != std::wstring::npos))
+                        {
+                            score += 1000;
+                        }
+
+                        if (titleMatchesSession(tabCustomTitle, sTitleLower))
+                        {
+                            score += 600;
+                        }
+                        if (tabTitle != tabCustomTitle && titleMatchesSession(tabTitle, sTitleLower))
+                        {
+                            score += 600;
+                        }
+
+                        if (!effFolderLower.empty())
+                        {
+                            if (!sDirLower.empty() && sDirLower == effFolderLower)
+                            {
+                                score += 400;
+                            }
+                            else if (!sSrcWsLower.empty() && sSrcWsLower == effFolderLower)
+                            {
+                                score += 300;
+                            }
+                            else if (!effLeafLower.empty() && effLeafLower.size() >= 4 && sDirLower.find(effLeafLower) != std::wstring::npos)
+                            {
+                                score += 250;
+                            }
+                            else if (!effLeafLower.empty() && sLeafLower == effLeafLower)
+                            {
+                                score += 200;
+                            }
+                        }
+
+                        if (procStartEpoch > 0 && s.sortEpochSeconds >= procStartEpoch - 15)
+                        {
+                            score += 300;
+                        }
+
+                        if (score > bestScore ||
+                            (score == bestScore && bestIdx < allSessions.size() && s.sortEpochSeconds > allSessions[bestIdx].sortEpochSeconds))
+                        {
+                            bestScore = score;
+                            bestIdx = i;
+                        }
+                    }
+
+                    if (bestIdx < allSessions.size() && bestScore >= 200)
+                    {
+                        const auto& best = allSessions[bestIdx];
+                        claimedSessionIds.insert(AgentSessionEnumerator::detail::ToLowerW(best.id));
+                        if (entry.tab)
+                        {
+                            entry.tab->SetBoundAgentSession(entry.agentShort, best.id, entry.yolo);
+                        }
+                        const std::wstring finalDir = resolveBestWorkingDir(entry, best.workingDir);
+                        if (const auto resumeCmd = AgentSessionEnumerator::BuildResumeCommand(entry.agentShort, best.id, entry.yolo, finalDir);
+                            !resumeCmd.empty())
+                        {
+                            entry.newTermArgs.Commandline(winrt::hstring{ resumeCmd });
+                        }
+                        if (!finalDir.empty())
+                        {
+                            entry.newTermArgs.StartingDirectory(winrt::hstring{ finalDir });
+                        }
+                    }
+                    else if (entry.agentShort == L"grok")
+                    {
+                        // Guarantee Grok tabs never fall back to raw l_grok.bat (which starts a blank session)
+                        const std::wstring finalDir = resolveBestWorkingDir(entry, effFolder);
+                        std::wstring cmd = entry.yolo ? L"grok --always-approve" : L"grok";
+                        if (!finalDir.empty())
+                        {
+                            cmd += L" --cwd \"" + finalDir + L"\"";
+                            entry.newTermArgs.StartingDirectory(winrt::hstring{ finalDir });
+                        }
+                        cmd += L" --continue";
+                        entry.newTermArgs.Commandline(winrt::hstring{ cmd });
+                    }
+                }
+            }
+
+            actions.insert(actions.end(),
+                           std::make_move_iterator(entry.tabActions.begin()),
+                           std::make_move_iterator(entry.tabActions.end()));
+        }
+
+        // Save managed-agent manifest alongside state.json
+        _SaveManagedAgentsManifest();
 
         // Avoid persisting a window with zero tabs, because `BuildStartupActions` happened to return an empty vector.
         if (actions.empty())
@@ -3797,6 +4303,52 @@ namespace winrt::TerminalApp::implementation
     }
 
     // NOTE: callers of _MakePane should be able to accept nullptr as a return
+    namespace
+    {
+        void WriteLaunchLog(std::wstring_view msg)
+        {
+            try
+            {
+                static std::mutex s_logMtx;
+                std::lock_guard<std::mutex> lock(s_logMtx);
+                std::filesystem::path logPath;
+                try
+                {
+                    const auto localFolder = Windows::Storage::ApplicationData::Current().LocalFolder().Path();
+                    logPath = std::filesystem::path{ std::wstring_view{ localFolder } } / L"launch.log";
+                }
+                catch (...)
+                {
+                    wchar_t* lad = nullptr;
+                    size_t len = 0;
+                    if (_wdupenv_s(&lad, &len, L"LOCALAPPDATA") == 0 && lad)
+                    {
+                        logPath = std::filesystem::path(lad) / L"TabbedTerminal" / L"launch.log";
+                        std::free(lad);
+                    }
+                }
+                if (logPath.empty()) return;
+                std::error_code ec;
+                std::filesystem::create_directories(logPath.parent_path(), ec);
+                if (std::filesystem::exists(logPath, ec) && std::filesystem::file_size(logPath, ec) > 256 * 1024)
+                {
+                    std::filesystem::remove(logPath, ec);
+                }
+                SYSTEMTIME st{};
+                GetLocalTime(&st);
+                wchar_t ts[64];
+                swprintf_s(ts, L"[%04u-%02u-%02u %02u:%02u:%02u.%03u] ",
+                           st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond, st.wMilliseconds);
+                std::wofstream out(logPath, std::ios::app);
+                if (out.is_open())
+                {
+                    out << ts << msg << L"\n";
+                }
+            }
+            catch (...) {}
+        }
+    }
+
     // value gracefully.
     std::shared_ptr<Pane> TerminalPage::_MakePane(const INewContentArgs& contentArgs,
                                                   const winrt::TerminalApp::Tab& sourceTab,
@@ -3886,8 +4438,34 @@ namespace winrt::TerminalApp::implementation
                 content = *markdownContent;
             }
         }
+        else if (paneType.size() > 4 && std::wstring_view{ paneType }.substr(0, 4) == L"WEB:")
+        {
+            const std::wstring url{ std::wstring_view{ paneType }.substr(4) };
+            std::wstring title = L"Web";
+            std::wstring low = url;
+            std::transform(low.begin(), low.end(), low.begin(), [](wchar_t c) { return static_cast<wchar_t>(towlower(c)); });
+            if (low.find(L"chatgpt.com") != std::wstring::npos || low.find(L"openai.com") != std::wstring::npos)
+            {
+                title = L"ChatGPT";
+            }
+            else if (low.find(L"github.com") != std::wstring::npos)
+            {
+                title = L"GitHub";
+            }
+            else if (low.find(L"192.168.0.") != std::wstring::npos)
+            {
+                title = L"PIOS";
+            }
+            WriteLaunchLog(L"_MakePane restoring WEB tab: " + url);
+            const auto webContent = winrt::make_self<WebViewPaneContent>(winrt::hstring{ url }, winrt::hstring{ title });
+            content = *webContent;
+        }
 
-        assert(content);
+        if (!content)
+        {
+            WriteLaunchLog(L"_MakePane WARNING: unsupported paneType '" + std::wstring{ paneType } + L"', returning nullptr");
+            return nullptr;
+        }
 
         return std::make_shared<Pane>(content);
     }
@@ -5931,16 +6509,313 @@ namespace winrt::TerminalApp::implementation
         return profileMenuItemFlyout;
     }
 
-    // Vertical tab sidebar: add an entry for a new tab
-    void TerminalPage::_AddVerticalTabEntry(const winrt::TerminalApp::Tab& tab, uint32_t index)
+    namespace
+    {
+        struct ConsoleVisual
+        {
+            const wchar_t* displayName;
+            const wchar_t* glyph;
+            Windows::UI::Color accent;
+        };
+
+        std::wstring toLowerSidebar(std::wstring_view sv)
+        {
+            std::wstring out(sv);
+            std::transform(out.begin(), out.end(), out.begin(), [](wchar_t ch) {
+                return static_cast<wchar_t>(std::towlower(ch));
+            });
+            return out;
+        }
+
+        ConsoleVisual getConsoleVisual(std::wstring_view agentRaw)
+        {
+            const auto lower = toLowerSidebar(agentRaw);
+            if (lower == L"grok" || lower.find(L"grok") != std::wstring::npos)
+            {
+                return { L"Grok", L"\xE945", Windows::UI::ColorHelper::FromArgb(255, 255, 140, 0) };
+            }
+            if (lower == L"agy" || lower.find(L"antigravity") != std::wstring::npos)
+            {
+                return { L"Antigravity", L"\xE734", Windows::UI::ColorHelper::FromArgb(255, 0, 183, 255) };
+            }
+            if (lower == L"opencode" || lower.find(L"opencode") != std::wstring::npos)
+            {
+                return { L"OpenCode", L"\xE943", Windows::UI::ColorHelper::FromArgb(255, 46, 204, 113) };
+            }
+            if (lower == L"codex" || lower.find(L"codex") != std::wstring::npos)
+            {
+                return { L"Codex", L"\xE99A", Windows::UI::ColorHelper::FromArgb(255, 168, 85, 247) };
+            }
+            if (lower == L"copilot" || lower.find(L"copilot") != std::wstring::npos)
+            {
+                return { L"Copilot", L"\xE8F2", Windows::UI::ColorHelper::FromArgb(255, 59, 130, 246) };
+            }
+            if (lower == L"claude" || lower.find(L"claude") != std::wstring::npos)
+            {
+                return { L"Claude", L"\xE8F2", Windows::UI::ColorHelper::FromArgb(255, 217, 119, 87) };
+            }
+            if (lower == L"pwsh" || lower == L"powershell" || lower.find(L"powershell") != std::wstring::npos)
+            {
+                return { L"PowerShell", L"\xE756", Windows::UI::ColorHelper::FromArgb(255, 37, 99, 235) };
+            }
+            if (lower == L"cmd")
+            {
+                return { L"Command Prompt", L"\xE756", Windows::UI::ColorHelper::FromArgb(255, 148, 163, 184) };
+            }
+            if (lower == L"wsl")
+            {
+                return { L"WSL", L"\xE756", Windows::UI::ColorHelper::FromArgb(255, 233, 84, 32) };
+            }
+            if (lower == L"ssh")
+            {
+                return { L"SSH", L"\xE968", Windows::UI::ColorHelper::FromArgb(255, 20, 184, 166) };
+            }
+            if (lower == L"web")
+            {
+                return { L"Web", L"\xE774", Windows::UI::ColorHelper::FromArgb(255, 56, 189, 248) };
+            }
+            if (lower == L"win32")
+            {
+                return { L"Win32", L"\xE737", Windows::UI::ColorHelper::FromArgb(255, 245, 158, 11) };
+            }
+            if (lower == L"settings")
+            {
+                return { L"Settings", L"\xE713", Windows::UI::ColorHelper::FromArgb(255, 156, 163, 175) };
+            }
+            if (lower == L"launcher")
+            {
+                return { L"Launcher", L"\xE8A9", Windows::UI::ColorHelper::FromArgb(255, 250, 204, 21) };
+            }
+            return { L"Console", L"\xE756", Windows::UI::ColorHelper::FromArgb(255, 148, 163, 184) };
+        }
+
+        int parseIssueSortNumber(std::wstring_view issue)
+        {
+            std::wstring_view digits = issue;
+            const auto hashPos = digits.find(L'#');
+            if (hashPos != std::wstring_view::npos)
+            {
+                digits = digits.substr(hashPos + 1);
+            }
+            int value = 0;
+            bool found = false;
+            for (const wchar_t ch : digits)
+            {
+                if (ch >= L'0' && ch <= L'9')
+                {
+                    found = true;
+                    value = value * 10 + (ch - L'0');
+                    if (value > 99999999)
+                    {
+                        break;
+                    }
+                }
+                else if (found)
+                {
+                    break;
+                }
+            }
+            return found ? value : INT_MAX;
+        }
+
+        std::filesystem::path getSidebarConfigPath()
+        {
+            try
+            {
+                const auto localFolder = Windows::Storage::ApplicationData::Current().LocalFolder().Path();
+                return std::filesystem::path{ std::wstring_view{ localFolder } } / L"sidebar-layout.cfg";
+            }
+            catch (...)
+            {
+                wchar_t* localAppData = nullptr;
+                size_t len = 0;
+                if (_wdupenv_s(&localAppData, &len, L"LOCALAPPDATA") == 0 && localAppData)
+                {
+                    std::filesystem::path p = std::filesystem::path(localAppData) / L"TabbedTerminal" / L"sidebar-layout.cfg";
+                    std::free(localAppData);
+                    return p;
+                }
+                return {};
+            }
+        }
+    }
+
+    bool TerminalPage::_IsVerticalTabMode() const
+    {
+        if (!_settings)
+        {
+            return false;
+        }
+        const auto tabPos = _settings.GlobalSettings().TabPosition();
+        return tabPos == TabPosition::Left || tabPos == TabPosition::Right;
+    }
+
+    WUX::FrameworkElement TerminalPage::_GetVerticalTabAnchor(const winrt::com_ptr<Tab>& tabImpl) const
+    {
+        if (!_verticalTabListView || !tabImpl)
+        {
+            return nullptr;
+        }
+        for (size_t i = 0; i < _verticalDisplayTabs.size() && i < _verticalTabListView.Items().Size(); ++i)
+        {
+            if (auto t = _verticalDisplayTabs[i].get(); t && t.get() == tabImpl.get())
+            {
+                return _verticalTabListView.Items().GetAt(gsl::narrow_cast<uint32_t>(i)).try_as<WUX::FrameworkElement>();
+            }
+        }
+        return nullptr;
+    }
+
+    void TerminalPage::_LoadSidebarPreferences()
+    {
+        try
+        {
+            const auto path = getSidebarConfigPath();
+            if (path.empty() || !std::filesystem::exists(path))
+            {
+                return;
+            }
+            std::wifstream in(path);
+            if (!in.is_open())
+            {
+                return;
+            }
+            std::wstring line;
+            while (std::getline(in, line))
+            {
+                if (!line.empty() && line.back() == L'\r')
+                {
+                    line.pop_back();
+                }
+                const auto eq = line.find(L'=');
+                if (eq == std::wstring::npos)
+                {
+                    continue;
+                }
+                const auto key = line.substr(0, eq);
+                const auto val = line.substr(eq + 1);
+                if (key == L"groupBy")
+                {
+                    const int mode = _wtoi(val.c_str());
+                    if (mode >= 0 && mode <= 4)
+                    {
+                        _sidebarGroupMode = static_cast<SidebarGroupMode>(mode);
+                    }
+                }
+                else if (key == L"sortBy")
+                {
+                    const int mode = _wtoi(val.c_str());
+                    if (mode >= 0 && mode <= 4)
+                    {
+                        _sidebarSortMode = static_cast<SidebarSortMode>(mode);
+                    }
+                }
+                else if (key == L"groupOrder")
+                {
+                    _sidebarGroupOrder.clear();
+                    std::wistringstream ss(val);
+                    std::wstring item;
+                    while (std::getline(ss, item, L'|'))
+                    {
+                        if (!item.empty())
+                        {
+                            _sidebarGroupOrder.push_back(item);
+                        }
+                    }
+                }
+            }
+        }
+        catch (...)
+        {
+        }
+    }
+
+    void TerminalPage::_SaveSidebarPreferences() const
+    {
+        try
+        {
+            const auto path = getSidebarConfigPath();
+            if (path.empty())
+            {
+                return;
+            }
+            std::error_code ec;
+            std::filesystem::create_directories(path.parent_path(), ec);
+            std::wofstream out(path, std::ios::trunc);
+            if (!out.is_open())
+            {
+                return;
+            }
+            out << L"groupBy=" << static_cast<int>(_sidebarGroupMode) << L"\n";
+            out << L"sortBy=" << static_cast<int>(_sidebarSortMode) << L"\n";
+            out << L"groupOrder=";
+            for (size_t i = 0; i < _sidebarGroupOrder.size(); ++i)
+            {
+                if (i > 0)
+                {
+                    out << L'|';
+                }
+                out << _sidebarGroupOrder[i];
+            }
+            out << L"\n";
+        }
+        catch (...)
+        {
+        }
+    }
+
+    // Vertical tab sidebar: add a 2-line entry for a new tab
+    void TerminalPage::_AddVerticalTabEntry(const winrt::TerminalApp::Tab& tab, uint32_t /*index*/)
     {
         if (!_verticalTabListView)
         {
             return;
         }
 
-        // Build a Grid: [ColorBar (4px) | Spinner (Auto) | Title (*) | Close (Auto)]
+        auto tabImpl = _GetTabImpl(tab);
+        if (!tabImpl)
+        {
+            return;
+        }
+
+        struct VerticalTabRowWidgets
+        {
+            WUX::Controls::Grid rootGrid{ nullptr };
+            WUX::Controls::Border colorBar{ nullptr };
+            Microsoft::UI::Xaml::Controls::ProgressRing spinner{ nullptr };
+            WUX::Controls::Border turnStateBadge{ nullptr };
+            WUX::Controls::FontIcon turnStateIcon{ nullptr };
+            WUX::Controls::TextBlock titleText{ nullptr };
+            WUX::Controls::Border agentBadge{ nullptr };
+            WUX::Controls::TextBlock agentText{ nullptr };
+            WUX::Controls::Border swarmBadge{ nullptr };
+            WUX::Controls::TextBlock swarmText{ nullptr };
+            WUX::Controls::Border issueBadge{ nullptr };
+            WUX::Controls::TextBlock issueText{ nullptr };
+            WUX::Controls::Border modelBadge{ nullptr };
+            WUX::Controls::TextBlock modelText{ nullptr };
+            WUX::Controls::Border branchBadge{ nullptr };
+            WUX::Controls::TextBlock branchText{ nullptr };
+            WUX::Controls::TextBlock folderText{ nullptr };
+            WUX::Controls::Button gitChangesBtn{ nullptr };
+            WUX::Controls::TextBlock gitChangesText{ nullptr };
+            WUX::Controls::Button prRefsBtn{ nullptr };
+            WUX::Controls::Button issueRefsBtn{ nullptr };
+            WUX::Controls::FontIcon bellIcon{ nullptr };
+            WUX::Controls::Button closeBtn{ nullptr };
+            WUX::DispatcherTimer bellFlashTimer{ nullptr };
+            int bellFlashTicks{ 0 };
+        };
+
+        auto w = std::make_shared<VerticalTabRowWidgets>();
+
+        // Root Grid: [ColorBar (4px) | Spinner (Auto) | 2-line TextStack (*) | Close (Auto)]
         auto grid = WUX::Controls::Grid();
+        grid.Padding(WUX::ThicknessHelper::FromLengths(4, 4, 4, 4));
+        grid.CornerRadius(WUX::CornerRadiusHelper::FromUniformRadius(4));
+        grid.BorderThickness(WUX::ThicknessHelper::FromUniformLength(1));
+        grid.BorderBrush(WUX::Media::SolidColorBrush{ Windows::UI::Colors::Transparent() });
+        grid.Background(WUX::Media::SolidColorBrush{ Windows::UI::Colors::Transparent() });
 
         WUX::Controls::ColumnDefinition colorCol;
         colorCol.Width(WUX::GridLengthHelper::FromPixels(4));
@@ -5948,68 +6823,233 @@ namespace winrt::TerminalApp::implementation
         spinnerCol.Width(WUX::GridLengthHelper::Auto());
         WUX::Controls::ColumnDefinition titleCol;
         titleCol.Width(WUX::GridLengthHelper::FromValueAndType(1, WUX::GridUnitType::Star));
+        WUX::Controls::ColumnDefinition gitChgCol;
+        gitChgCol.Width(WUX::GridLengthHelper::Auto());
+        WUX::Controls::ColumnDefinition prRefsCol;
+        prRefsCol.Width(WUX::GridLengthHelper::Auto());
+        WUX::Controls::ColumnDefinition issueRefsCol;
+        issueRefsCol.Width(WUX::GridLengthHelper::Auto());
+        WUX::Controls::ColumnDefinition bellCol;
+        bellCol.Width(WUX::GridLengthHelper::Auto());
         WUX::Controls::ColumnDefinition closeCol;
         closeCol.Width(WUX::GridLengthHelper::Auto());
         grid.ColumnDefinitions().Append(colorCol);
         grid.ColumnDefinitions().Append(spinnerCol);
         grid.ColumnDefinitions().Append(titleCol);
+        grid.ColumnDefinitions().Append(gitChgCol);
+        grid.ColumnDefinitions().Append(prRefsCol);
+        grid.ColumnDefinitions().Append(issueRefsCol);
+        grid.ColumnDefinitions().Append(bellCol);
         grid.ColumnDefinitions().Append(closeCol);
 
         // Color indicator bar
         auto colorBar = WUX::Controls::Border();
         colorBar.Width(4);
         colorBar.CornerRadius(WUX::CornerRadiusHelper::FromUniformRadius(2));
-        colorBar.Margin(WUX::ThicknessHelper::FromLengths(0, 2, 4, 2));
+        colorBar.Margin(WUX::ThicknessHelper::FromLengths(0, 1, 6, 1));
         colorBar.Background(WUX::Media::SolidColorBrush{ Windows::UI::Colors::Transparent() });
         colorBar.VerticalAlignment(WUX::VerticalAlignment::Stretch);
         WUX::Controls::Grid::SetColumn(colorBar, 0);
         grid.Children().Append(colorBar);
 
-        // Update color bar from tab's current color, and apply to grid background
-        auto tabImpl = _GetTabImpl(tab);
-        if (tabImpl)
-        {
-            auto tabColor = tabImpl->GetTabColor();
-            if (tabColor.has_value())
-            {
-                colorBar.Background(WUX::Media::SolidColorBrush{ tabColor.value() });
-                // Apply a semi-transparent version to the whole tab background
-                auto bgColor = tabColor.value();
-                bgColor.A = 40; // subtle tint
-                grid.Background(WUX::Media::SolidColorBrush{ bgColor });
-            }
-        }
-
         // Progress spinner
         Microsoft::UI::Xaml::Controls::ProgressRing spinner;
         spinner.Width(14);
         spinner.Height(14);
-        spinner.Margin(WUX::ThicknessHelper::FromLengths(0, 0, 4, 0));
+        spinner.Margin(WUX::ThicknessHelper::FromLengths(0, 0, 5, 0));
         spinner.IsActive(false);
         spinner.Visibility(WUX::Visibility::Collapsed);
         spinner.VerticalAlignment(WUX::VerticalAlignment::Center);
         WUX::Controls::Grid::SetColumn(spinner, 1);
         grid.Children().Append(spinner);
 
-        // Update spinner from tab's current status
-        if (tabImpl)
-        {
-            auto status = tabImpl->TabStatus();
-            if (status.IsProgressRingActive())
-            {
-                spinner.IsActive(true);
-                spinner.IsIndeterminate(status.IsProgressRingIndeterminate());
-                spinner.Visibility(WUX::Visibility::Visible);
-            }
-        }
+        // Agent turn status badge (Completed / Waiting on you)
+        auto turnStateBadge = WUX::Controls::Border();
+        turnStateBadge.Width(18);
+        turnStateBadge.Height(18);
+        turnStateBadge.CornerRadius(WUX::CornerRadiusHelper::FromUniformRadius(9));
+        turnStateBadge.Margin(WUX::ThicknessHelper::FromLengths(0, 0, 5, 0));
+        turnStateBadge.BorderThickness(WUX::ThicknessHelper::FromUniformLength(1));
+        turnStateBadge.VerticalAlignment(WUX::VerticalAlignment::Center);
+        turnStateBadge.HorizontalAlignment(WUX::HorizontalAlignment::Center);
+        turnStateBadge.Visibility(WUX::Visibility::Collapsed);
+        WUX::Controls::FontIcon turnStateIcon;
+        turnStateIcon.FontFamily(WUX::Media::FontFamily{ L"Segoe Fluent Icons, Segoe MDL2 Assets" });
+        turnStateIcon.FontSize(10.5);
+        turnStateIcon.HorizontalAlignment(WUX::HorizontalAlignment::Center);
+        turnStateIcon.VerticalAlignment(WUX::VerticalAlignment::Center);
+        turnStateBadge.Child(turnStateIcon);
+        WUX::Controls::Grid::SetColumn(turnStateBadge, 1);
+        grid.Children().Append(turnStateBadge);
 
-        // Title — use the dynamic tab title (same as taskbar)
-        auto textBlock = WUX::Controls::TextBlock();
-        textBlock.Text(tab.Title());
-        textBlock.TextTrimming(WUX::TextTrimming::CharacterEllipsis);
-        textBlock.VerticalAlignment(WUX::VerticalAlignment::Center);
-        WUX::Controls::Grid::SetColumn(textBlock, 2);
-        grid.Children().Append(textBlock);
+        // 2-line content stack
+        auto textStack = WUX::Controls::StackPanel();
+        textStack.Orientation(WUX::Controls::Orientation::Vertical);
+        textStack.Spacing(2);
+        textStack.VerticalAlignment(WUX::VerticalAlignment::Center);
+        WUX::Controls::Grid::SetColumn(textStack, 2);
+
+        // Line 1: Title
+        auto titleText = WUX::Controls::TextBlock();
+        titleText.FontSize(12.5);
+        titleText.FontWeight(Windows::UI::Text::FontWeights::SemiBold());
+        titleText.TextTrimming(WUX::TextTrimming::CharacterEllipsis);
+        titleText.MaxLines(1);
+        textStack.Children().Append(titleText);
+
+        // Line 2: [Console badge] [Model badge] [Swarm badge] [GH Issue badge] [Branch/WT badge] [Working Folder]
+        auto subGrid = WUX::Controls::Grid();
+        WUX::Controls::ColumnDefinition agentCol, modelCol, swarmCol, issueCol, branchCol, folderCol;
+        agentCol.Width(WUX::GridLengthHelper::Auto());
+        modelCol.Width(WUX::GridLengthHelper::Auto());
+        swarmCol.Width(WUX::GridLengthHelper::Auto());
+        issueCol.Width(WUX::GridLengthHelper::Auto());
+        branchCol.Width(WUX::GridLengthHelper::Auto());
+        folderCol.Width(WUX::GridLengthHelper::FromValueAndType(1, WUX::GridUnitType::Star));
+        subGrid.ColumnDefinitions().Append(agentCol);
+        subGrid.ColumnDefinitions().Append(modelCol);
+        subGrid.ColumnDefinitions().Append(swarmCol);
+        subGrid.ColumnDefinitions().Append(issueCol);
+        subGrid.ColumnDefinitions().Append(branchCol);
+        subGrid.ColumnDefinitions().Append(folderCol);
+
+        auto agentBadge = WUX::Controls::Border();
+        agentBadge.CornerRadius(WUX::CornerRadiusHelper::FromUniformRadius(3));
+        agentBadge.BorderThickness(WUX::ThicknessHelper::FromUniformLength(1));
+        agentBadge.Padding(WUX::ThicknessHelper::FromLengths(4, 0, 4, 1));
+        agentBadge.Margin(WUX::ThicknessHelper::FromLengths(0, 0, 4, 0));
+        agentBadge.VerticalAlignment(WUX::VerticalAlignment::Center);
+        auto agentText = WUX::Controls::TextBlock();
+        agentText.FontSize(9.5);
+        agentText.FontWeight(Windows::UI::Text::FontWeights::SemiBold());
+        agentBadge.Child(agentText);
+        WUX::Controls::Grid::SetColumn(agentBadge, 0);
+        subGrid.Children().Append(agentBadge);
+
+        auto modelBadge = WUX::Controls::Border();
+        modelBadge.CornerRadius(WUX::CornerRadiusHelper::FromUniformRadius(3));
+        modelBadge.Padding(WUX::ThicknessHelper::FromLengths(4, 0, 4, 1));
+        modelBadge.Margin(WUX::ThicknessHelper::FromLengths(0, 0, 4, 0));
+        modelBadge.Background(WUX::Media::SolidColorBrush{ Windows::UI::ColorHelper::FromArgb(58, 99, 102, 241) });
+        modelBadge.VerticalAlignment(WUX::VerticalAlignment::Center);
+        modelBadge.Visibility(WUX::Visibility::Collapsed);
+        auto modelText = WUX::Controls::TextBlock();
+        modelText.FontSize(9.5);
+        modelText.FontWeight(Windows::UI::Text::FontWeights::SemiBold());
+        modelBadge.Child(modelText);
+        WUX::Controls::Grid::SetColumn(modelBadge, 1);
+        subGrid.Children().Append(modelBadge);
+
+        auto swarmBadge = WUX::Controls::Border();
+        swarmBadge.CornerRadius(WUX::CornerRadiusHelper::FromUniformRadius(3));
+        swarmBadge.Padding(WUX::ThicknessHelper::FromLengths(4, 0, 4, 1));
+        swarmBadge.Margin(WUX::ThicknessHelper::FromLengths(0, 0, 4, 0));
+        swarmBadge.Background(WUX::Media::SolidColorBrush{ Windows::UI::ColorHelper::FromArgb(56, 168, 85, 247) });
+        swarmBadge.VerticalAlignment(WUX::VerticalAlignment::Center);
+        swarmBadge.Visibility(WUX::Visibility::Collapsed);
+        auto swarmText = WUX::Controls::TextBlock();
+        swarmText.FontSize(9.5);
+        swarmText.FontWeight(Windows::UI::Text::FontWeights::SemiBold());
+        swarmBadge.Child(swarmText);
+        WUX::Controls::Grid::SetColumn(swarmBadge, 2);
+        subGrid.Children().Append(swarmBadge);
+
+        auto issueBadge = WUX::Controls::Border();
+        issueBadge.CornerRadius(WUX::CornerRadiusHelper::FromUniformRadius(3));
+        issueBadge.Padding(WUX::ThicknessHelper::FromLengths(4, 0, 4, 1));
+        issueBadge.Margin(WUX::ThicknessHelper::FromLengths(0, 0, 4, 0));
+        issueBadge.Background(WUX::Media::SolidColorBrush{ Windows::UI::ColorHelper::FromArgb(72, 255, 193, 7) });
+        issueBadge.VerticalAlignment(WUX::VerticalAlignment::Center);
+        issueBadge.Visibility(WUX::Visibility::Collapsed);
+        auto issueText = WUX::Controls::TextBlock();
+        issueText.FontSize(9.5);
+        issueText.FontWeight(Windows::UI::Text::FontWeights::SemiBold());
+        issueBadge.Child(issueText);
+        WUX::Controls::Grid::SetColumn(issueBadge, 3);
+        subGrid.Children().Append(issueBadge);
+
+        auto branchBadge = WUX::Controls::Border();
+        branchBadge.CornerRadius(WUX::CornerRadiusHelper::FromUniformRadius(3));
+        branchBadge.Padding(WUX::ThicknessHelper::FromLengths(4, 0, 4, 1));
+        branchBadge.Margin(WUX::ThicknessHelper::FromLengths(0, 0, 4, 0));
+        branchBadge.Background(WUX::Media::SolidColorBrush{ Windows::UI::ColorHelper::FromArgb(54, 16, 185, 129) });
+        branchBadge.VerticalAlignment(WUX::VerticalAlignment::Center);
+        branchBadge.Visibility(WUX::Visibility::Collapsed);
+        auto branchText = WUX::Controls::TextBlock();
+        branchText.FontSize(9.5);
+        branchText.FontWeight(Windows::UI::Text::FontWeights::SemiBold());
+        branchText.TextTrimming(WUX::TextTrimming::CharacterEllipsis);
+        branchText.MaxWidth(110);
+        branchBadge.Child(branchText);
+        WUX::Controls::Grid::SetColumn(branchBadge, 4);
+        subGrid.Children().Append(branchBadge);
+
+        auto folderText = WUX::Controls::TextBlock();
+        folderText.FontSize(10.5);
+        folderText.Opacity(0.75);
+        folderText.TextTrimming(WUX::TextTrimming::CharacterEllipsis);
+        folderText.MaxLines(1);
+        folderText.VerticalAlignment(WUX::VerticalAlignment::Center);
+        WUX::Controls::Grid::SetColumn(folderText, 5);
+        subGrid.Children().Append(folderText);
+
+        textStack.Children().Append(subGrid);
+        grid.Children().Append(textStack);
+
+        // Compact PR / Issue presence indicator buttons (click to expand grouped list under tab)
+        auto makePresenceBtn = [](const wchar_t* glyph, Windows::UI::Color tint) {
+            auto btn = WUX::Controls::Button();
+            btn.Padding(WUX::ThicknessHelper::FromLengths(3, 1, 3, 1));
+            btn.MinWidth(20);
+            btn.MinHeight(18);
+            btn.Margin(WUX::ThicknessHelper::FromLengths(1, 0, 1, 0));
+            btn.VerticalAlignment(WUX::VerticalAlignment::Top);
+            btn.Background(WUX::Media::SolidColorBrush{ Windows::UI::ColorHelper::FromArgb(36, tint.R, tint.G, tint.B) });
+            btn.BorderThickness(WUX::ThicknessHelper::FromUniformLength(0));
+            btn.Visibility(WUX::Visibility::Collapsed);
+            WUX::Controls::FontIcon ic;
+            ic.FontFamily(WUX::Media::FontFamily{ L"Segoe Fluent Icons, Segoe MDL2 Assets" });
+            ic.Glyph(glyph);
+            ic.FontSize(10.5);
+            ic.Foreground(WUX::Media::SolidColorBrush{ tint });
+            btn.Content(ic);
+            return btn;
+        };
+
+        auto gitChangesBtn = WUX::Controls::Button();
+        gitChangesBtn.Padding(WUX::ThicknessHelper::FromLengths(4, 1, 4, 1));
+        gitChangesBtn.MinWidth(22);
+        gitChangesBtn.MinHeight(18);
+        gitChangesBtn.Margin(WUX::ThicknessHelper::FromLengths(1, 0, 1, 0));
+        gitChangesBtn.VerticalAlignment(WUX::VerticalAlignment::Top);
+        gitChangesBtn.BorderThickness(WUX::ThicknessHelper::FromUniformLength(0));
+        gitChangesBtn.Visibility(WUX::Visibility::Collapsed);
+        auto gitChangesText = WUX::Controls::TextBlock();
+        gitChangesText.FontSize(9.5);
+        gitChangesText.FontWeight(Windows::UI::Text::FontWeights::SemiBold());
+        gitChangesBtn.Content(gitChangesText);
+        WUX::Controls::Grid::SetColumn(gitChangesBtn, 3);
+        grid.Children().Append(gitChangesBtn);
+
+        auto prRefsBtn = makePresenceBtn(L"\xE8F1", Windows::UI::ColorHelper::FromArgb(255, 168, 85, 247));
+        WUX::Controls::Grid::SetColumn(prRefsBtn, 4);
+        grid.Children().Append(prRefsBtn);
+
+        auto issueRefsBtn = makePresenceBtn(L"\xE946", Windows::UI::ColorHelper::FromArgb(255, 34, 197, 94));
+        WUX::Controls::Grid::SetColumn(issueRefsBtn, 5);
+        grid.Children().Append(issueRefsBtn);
+
+        // Bell indicator icon (shown on BEL)
+        WUX::Controls::FontIcon bellIcon;
+        bellIcon.FontFamily(WUX::Media::FontFamily{ L"Segoe Fluent Icons, Segoe MDL2 Assets" });
+        bellIcon.Glyph(L"\xEA8F");
+        bellIcon.FontSize(11);
+        bellIcon.Margin(WUX::ThicknessHelper::FromLengths(2, 0, 3, 0));
+        bellIcon.Foreground(WUX::Media::SolidColorBrush{ Windows::UI::ColorHelper::FromArgb(255, 251, 191, 36) });
+        bellIcon.VerticalAlignment(WUX::VerticalAlignment::Top);
+        bellIcon.Visibility(WUX::Visibility::Collapsed);
+        WUX::Controls::Grid::SetColumn(bellIcon, 6);
+        grid.Children().Append(bellIcon);
 
         // Close button
         auto closeBtn = WUX::Controls::Button();
@@ -6021,285 +7061,3573 @@ namespace winrt::TerminalApp::implementation
         closeBtn.MinHeight(0);
         closeBtn.Width(20);
         closeBtn.Height(20);
-        closeBtn.VerticalAlignment(WUX::VerticalAlignment::Center);
+        closeBtn.VerticalAlignment(WUX::VerticalAlignment::Top);
         closeBtn.Background(WUX::Media::SolidColorBrush{ Windows::UI::Colors::Transparent() });
         closeBtn.BorderThickness(WUX::ThicknessHelper::FromUniformLength(0));
-        WUX::Controls::Grid::SetColumn(closeBtn, 3);
+        WUX::Controls::Grid::SetColumn(closeBtn, 7);
+        grid.Children().Append(closeBtn);
+
+        w->rootGrid = grid;
+        w->colorBar = colorBar;
+        w->spinner = spinner;
+        w->turnStateBadge = turnStateBadge;
+        w->turnStateIcon = turnStateIcon;
+        w->titleText = titleText;
+        w->agentBadge = agentBadge;
+        w->agentText = agentText;
+        w->modelBadge = modelBadge;
+        w->modelText = modelText;
+        w->swarmBadge = swarmBadge;
+        w->swarmText = swarmText;
+        w->issueBadge = issueBadge;
+        w->issueText = issueText;
+        w->branchBadge = branchBadge;
+        w->branchText = branchText;
+        w->folderText = folderText;
+        w->gitChangesBtn = gitChangesBtn;
+        w->gitChangesText = gitChangesText;
+        w->prRefsBtn = prRefsBtn;
+        w->issueRefsBtn = issueRefsBtn;
+        w->bellIcon = bellIcon;
+        w->closeBtn = closeBtn;
+
+        auto weakThisForBtns = get_weak();
+        auto weakTabForBtns = tabImpl->get_weak();
+        gitChangesBtn.Click([weakThisForBtns, weakTabForBtns](auto&&, auto&&) {
+            auto page = weakThisForBtns.get();
+            auto t = weakTabForBtns.get();
+            if (!page || !t) return;
+            if (page->_expandedTabGitChanges.count(t.get())) page->_expandedTabGitChanges.erase(t.get());
+            else page->_expandedTabGitChanges.insert(t.get());
+            page->_RebuildVerticalTabSidebar();
+        });
+        prRefsBtn.Click([weakThisForBtns, weakTabForBtns](auto&&, auto&&) {
+            auto page = weakThisForBtns.get();
+            auto t = weakTabForBtns.get();
+            if (!page || !t) return;
+            if (page->_expandedTabPrRefs.count(t.get())) page->_expandedTabPrRefs.erase(t.get());
+            else page->_expandedTabPrRefs.insert(t.get());
+            page->_RebuildVerticalTabSidebar();
+        });
+        issueRefsBtn.Click([weakThisForBtns, weakTabForBtns](auto&&, auto&&) {
+            auto page = weakThisForBtns.get();
+            auto t = weakTabForBtns.get();
+            if (!page || !t) return;
+            if (page->_expandedTabIssueRefs.count(t.get())) page->_expandedTabIssueRefs.erase(t.get());
+            else page->_expandedTabIssueRefs.insert(t.get());
+            page->_RebuildVerticalTabSidebar();
+        });
 
         auto weakThis = get_weak();
+        auto weakTab = tabImpl->get_weak();
 
-        // Close handler
-        closeBtn.Click([weakThis, closeBtnWeak = winrt::make_weak(closeBtn)](auto&&, auto&&) {
-            auto page = weakThis.get();
-            auto btn = closeBtnWeak.get();
-            if (!page || !btn)
-                return;
-            auto items = page->_verticalTabListView.Items();
-            for (uint32_t i = 0; i < items.Size(); i++)
+        auto refreshVisuals = [weakThis, weakTab, w](bool indented) {
+            auto t = weakTab.get();
+            if (!t)
             {
-                if (auto itemGrid = items.GetAt(i).try_as<WUX::Controls::Grid>())
+                return;
+            }
+
+            w->rootGrid.Margin(WUX::ThicknessHelper::FromLengths(indented ? 10.0 : 0.0, 0, 0, 0));
+
+            const auto title = t->Title();
+            const auto agent = t->GetEffectiveAgentCommand();
+            const auto issue = t->GetWorkingIssue();
+            const auto folder = t->GetEffectiveWorkingFolder();
+            const auto group = t->GetGroupName();
+            const auto liveModel = t->GetLiveModel();
+            const auto liveBranch = t->GetLiveGitBranch();
+            const bool isWorktree = t->GetLiveIsWorktree();
+            const auto wtName = t->GetLiveWorktreeName();
+            const bool hasBell = t->TabStatus().BellIndicator();
+            const bool progActive = t->TabStatus().IsProgressRingActive();
+            const auto turnState = t->GetLiveTurnState();
+
+            w->titleText.Text(title);
+            w->bellIcon.Visibility(hasBell ? WUX::Visibility::Visible : WUX::Visibility::Collapsed);
+
+            if (progActive || turnState == Tab::AgentTurnState::Working)
+            {
+                w->spinner.IsActive(true);
+                w->spinner.IsIndeterminate(progActive ? t->TabStatus().IsProgressRingIndeterminate() : true);
+                w->spinner.Visibility(WUX::Visibility::Visible);
+                w->turnStateBadge.Visibility(WUX::Visibility::Collapsed);
+                WUX::Controls::ToolTipService::SetToolTip(w->spinner, winrt::box_value(L"Agent working..."));
+            }
+            else if (turnState == Tab::AgentTurnState::WaitingOnUser)
+            {
+                w->spinner.IsActive(false);
+                w->spinner.Visibility(WUX::Visibility::Collapsed);
+                w->turnStateIcon.Glyph(L"\xE7BA");
+                w->turnStateIcon.Foreground(WUX::Media::SolidColorBrush{ Windows::UI::ColorHelper::FromArgb(255, 251, 191, 36) });
+                w->turnStateBadge.Background(WUX::Media::SolidColorBrush{ Windows::UI::ColorHelper::FromArgb(72, 245, 158, 11) });
+                w->turnStateBadge.BorderBrush(WUX::Media::SolidColorBrush{ Windows::UI::ColorHelper::FromArgb(215, 245, 158, 11) });
+                w->turnStateBadge.Visibility(WUX::Visibility::Visible);
+                WUX::Controls::ToolTipService::SetToolTip(w->turnStateBadge, winrt::box_value(L"Waiting on you"));
+            }
+            else if (turnState == Tab::AgentTurnState::Completed)
+            {
+                w->spinner.IsActive(false);
+                w->spinner.Visibility(WUX::Visibility::Collapsed);
+                w->turnStateIcon.Glyph(L"\xE73E");
+                w->turnStateIcon.Foreground(WUX::Media::SolidColorBrush{ Windows::UI::ColorHelper::FromArgb(255, 74, 222, 128) });
+                w->turnStateBadge.Background(WUX::Media::SolidColorBrush{ Windows::UI::ColorHelper::FromArgb(52, 34, 197, 94) });
+                w->turnStateBadge.BorderBrush(WUX::Media::SolidColorBrush{ Windows::UI::ColorHelper::FromArgb(185, 34, 197, 94) });
+                w->turnStateBadge.Visibility(WUX::Visibility::Visible);
+                WUX::Controls::ToolTipService::SetToolTip(w->turnStateBadge, winrt::box_value(L"Turn completed — ready"));
+            }
+            else
+            {
+                w->spinner.IsActive(false);
+                w->spinner.Visibility(WUX::Visibility::Collapsed);
+                w->turnStateBadge.Visibility(WUX::Visibility::Collapsed);
+            }
+
+            if (auto page = weakThis.get())
+            {
+                const int trackedChg = t->GetLiveTrackedChanges();
+                const int untrackedChg = t->GetLiveUntrackedChanges();
+                const int totalChg = trackedChg + untrackedChg;
+                const bool gitExpanded = (page->_expandedTabGitChanges.count(t.get()) > 0);
+                w->gitChangesBtn.Visibility(totalChg == 0 ? WUX::Visibility::Collapsed : WUX::Visibility::Visible);
+                if (totalChg > 0)
                 {
-                    for (auto&& child : itemGrid.Children())
+                    std::wstring badgeTxt;
+                    if (trackedChg > 0 && untrackedChg > 0) badgeTxt = std::to_wstring(trackedChg) + L"+" + std::to_wstring(untrackedChg);
+                    else if (trackedChg > 0) badgeTxt = std::to_wstring(trackedChg);
+                    else badgeTxt = L"+" + std::to_wstring(untrackedChg);
+                    w->gitChangesText.Text(winrt::hstring{ badgeTxt });
+                    const auto tint = (totalChg >= 15)
+                                          ? Windows::UI::ColorHelper::FromArgb(255, 239, 68, 68)
+                                          : Windows::UI::ColorHelper::FromArgb(255, 245, 158, 11);
+                    w->gitChangesText.Foreground(WUX::Media::SolidColorBrush{ tint });
+                    w->gitChangesBtn.Background(WUX::Media::SolidColorBrush{
+                        Windows::UI::ColorHelper::FromArgb(gitExpanded ? 110 : 44, tint.R, tint.G, tint.B) });
+                    WUX::Controls::ToolTipService::SetToolTip(
+                        w->gitChangesBtn,
+                        winrt::box_value(winrt::hstring{
+                            std::to_wstring(trackedChg) + L" tracked, " + std::to_wstring(untrackedChg) +
+                            L" untracked change(s) — click to " + (gitExpanded ? L"collapse" : L"expand") }));
+                }
+
+                std::vector<GitHubCliHelper::GhItem> openPrs;
+                std::vector<GitHubCliHelper::GhItem> openIssues;
+                page->_CollectOpenRefsForTab(t, openPrs, openIssues);
+
+                const bool prExpanded = (page->_expandedTabPrRefs.count(t.get()) > 0);
+                w->prRefsBtn.Visibility(openPrs.empty() ? WUX::Visibility::Collapsed : WUX::Visibility::Visible);
+                if (!openPrs.empty())
+                {
+                    w->prRefsBtn.Background(WUX::Media::SolidColorBrush{
+                        Windows::UI::ColorHelper::FromArgb(prExpanded ? 110 : 36, 168, 85, 247) });
+                    WUX::Controls::ToolTipService::SetToolTip(
+                        w->prRefsBtn,
+                        winrt::box_value(winrt::hstring{
+                            std::to_wstring(openPrs.size()) + L" open PR(s) — click to " + (prExpanded ? L"collapse" : L"expand") }));
+                }
+
+                const bool issExpanded = (page->_expandedTabIssueRefs.count(t.get()) > 0);
+                w->issueRefsBtn.Visibility(openIssues.empty() ? WUX::Visibility::Collapsed : WUX::Visibility::Visible);
+                if (!openIssues.empty())
+                {
+                    w->issueRefsBtn.Background(WUX::Media::SolidColorBrush{
+                        Windows::UI::ColorHelper::FromArgb(issExpanded ? 110 : 36, 34, 197, 94) });
+                    WUX::Controls::ToolTipService::SetToolTip(
+                        w->issueRefsBtn,
+                        winrt::box_value(winrt::hstring{
+                            std::to_wstring(openIssues.size()) + L" open issue(s) — click to " + (issExpanded ? L"collapse" : L"expand") }));
+                }
+            }
+
+            if (!agent.empty())
+            {
+                const auto visual = getConsoleVisual(agent);
+                auto badgeBg = visual.accent;
+                badgeBg.A = 64;
+                auto badgeBorder = visual.accent;
+                badgeBorder.A = 140;
+                w->agentBadge.Background(WUX::Media::SolidColorBrush{ badgeBg });
+                w->agentBadge.BorderBrush(WUX::Media::SolidColorBrush{ badgeBorder });
+                w->agentText.Text(agent);
+                w->agentBadge.Visibility(WUX::Visibility::Visible);
+            }
+            else
+            {
+                w->agentBadge.Visibility(WUX::Visibility::Collapsed);
+            }
+
+            const auto shortModel = AgentSessionEnumerator::FormatShortModelName(liveModel);
+            if (!shortModel.empty())
+            {
+                w->modelText.Text(winrt::hstring{ shortModel });
+                w->modelBadge.Visibility(WUX::Visibility::Visible);
+            }
+            else
+            {
+                w->modelBadge.Visibility(WUX::Visibility::Collapsed);
+            }
+
+            bool showSwarmBadge = !group.empty();
+            if (auto page = weakThis.get())
+            {
+                if (page->_sidebarGroupMode == SidebarGroupMode::BySwarm ||
+                    page->_sidebarGroupMode == SidebarGroupMode::BySwarmIssue)
+                {
+                    showSwarmBadge = false;
+                }
+            }
+            if (showSwarmBadge)
+            {
+                w->swarmText.Text(group);
+                w->swarmBadge.Visibility(WUX::Visibility::Visible);
+            }
+            else
+            {
+                w->swarmBadge.Visibility(WUX::Visibility::Collapsed);
+            }
+
+            if (!issue.empty())
+            {
+                w->issueText.Text(issue);
+                w->issueBadge.Visibility(WUX::Visibility::Visible);
+            }
+            else
+            {
+                w->issueBadge.Visibility(WUX::Visibility::Collapsed);
+            }
+
+            if (!liveBranch.empty() || isWorktree)
+            {
+                std::wstring brLabel;
+                if (isWorktree && !wtName.empty())
+                {
+                    brLabel = L"wt:" + std::wstring{ wtName };
+                    if (!liveBranch.empty())
                     {
-                        if (child.try_as<WUX::Controls::Button>() == btn)
-                        {
-                            page->_OnVerticalTabCloseClick(i);
-                            return;
-                        }
+                        brLabel += L" (" + std::wstring{ liveBranch } + L")";
                     }
+                    w->branchBadge.Background(WUX::Media::SolidColorBrush{ Windows::UI::ColorHelper::FromArgb(62, 245, 158, 11) });
+                }
+                else
+                {
+                    brLabel = std::wstring{ liveBranch };
+                    w->branchBadge.Background(WUX::Media::SolidColorBrush{ Windows::UI::ColorHelper::FromArgb(54, 16, 185, 129) });
+                }
+                w->branchText.Text(winrt::hstring{ brLabel });
+                w->branchBadge.Visibility(WUX::Visibility::Visible);
+            }
+            else
+            {
+                w->branchBadge.Visibility(WUX::Visibility::Collapsed);
+            }
+
+            const auto shortFolder = Tab::FormatShortFolder(folder);
+            w->folderText.Text(shortFolder);
+            w->folderText.Visibility(shortFolder.empty() ? WUX::Visibility::Collapsed : WUX::Visibility::Visible);
+
+            // Full tooltip with all metadata
+            std::wstring tip = std::wstring{ title };
+            if (turnState == Tab::AgentTurnState::Working)
+            {
+                tip += L"\nStatus: Working...";
+            }
+            else if (turnState == Tab::AgentTurnState::WaitingOnUser)
+            {
+                tip += L"\nStatus: Waiting on you";
+            }
+            else if (turnState == Tab::AgentTurnState::Completed)
+            {
+                tip += L"\nStatus: Completed (ready)";
+            }
+            if (!agent.empty())
+            {
+                tip += L"\nAgent: " + std::wstring{ agent };
+            }
+            if (!liveModel.empty())
+            {
+                tip += L"\nModel: " + std::wstring{ liveModel };
+            }
+            if (!group.empty())
+            {
+                tip += L"\nSwarm / Group: " + std::wstring{ group };
+            }
+            if (!issue.empty())
+            {
+                tip += L"\nIssue: " + std::wstring{ issue };
+            }
+            if (isWorktree && !wtName.empty())
+            {
+                tip += L"\nWorktree: " + std::wstring{ wtName };
+            }
+            if (!liveBranch.empty())
+            {
+                tip += L"\nBranch: " + std::wstring{ liveBranch };
+            }
+            const int tipTracked = t->GetLiveTrackedChanges();
+            const int tipUntracked = t->GetLiveUntrackedChanges();
+            if (tipTracked > 0 || tipUntracked > 0)
+            {
+                tip += L"\nGit Changes: " + std::to_wstring(tipTracked) + L" tracked, " + std::to_wstring(tipUntracked) + L" untracked";
+            }
+            if (!folder.empty())
+            {
+                tip += L"\nFolder: " + std::wstring{ folder };
+            }
+            WUX::Controls::ToolTipService::SetToolTip(w->rootGrid, winrt::box_value(winrt::hstring{ tip }));
+
+            // Color bar + strong tinted background + subtle border (preserve amber bell flash)
+            const auto tabColor = t->GetTabColor();
+            if (tabColor.has_value())
+            {
+                const auto c = tabColor.value();
+                w->colorBar.Background(WUX::Media::SolidColorBrush{ c });
+                if (w->bellFlashTicks == 0)
+                {
+                    if (hasBell)
+                    {
+                        w->rootGrid.Background(WUX::Media::SolidColorBrush{ Windows::UI::ColorHelper::FromArgb(72, 251, 191, 36) });
+                        w->rootGrid.BorderBrush(WUX::Media::SolidColorBrush{ Windows::UI::ColorHelper::FromArgb(200, 251, 191, 36) });
+                    }
+                    else
+                    {
+                        auto bgColor = c;
+                        bgColor.A = 75;
+                        w->rootGrid.Background(WUX::Media::SolidColorBrush{ bgColor });
+                        auto borderColor = c;
+                        borderColor.A = 125;
+                        w->rootGrid.BorderBrush(WUX::Media::SolidColorBrush{ borderColor });
+                    }
+                }
+            }
+            else
+            {
+                const auto transparent = WUX::Media::SolidColorBrush{ Windows::UI::Colors::Transparent() };
+                w->colorBar.Background(transparent);
+                if (w->bellFlashTicks == 0)
+                {
+                    if (hasBell)
+                    {
+                        w->rootGrid.Background(WUX::Media::SolidColorBrush{ Windows::UI::ColorHelper::FromArgb(60, 251, 191, 36) });
+                        w->rootGrid.BorderBrush(WUX::Media::SolidColorBrush{ Windows::UI::ColorHelper::FromArgb(190, 251, 191, 36) });
+                    }
+                    else
+                    {
+                        w->rootGrid.Background(transparent);
+                        w->rootGrid.BorderBrush(transparent);
+                    }
+                }
+            }
+        };
+
+        // Initial spinner state
+        {
+            const auto status = tabImpl->TabStatus();
+            if (status.IsProgressRingActive())
+            {
+                spinner.IsActive(true);
+                spinner.IsIndeterminate(status.IsProgressRingIndeterminate());
+                spinner.Visibility(WUX::Visibility::Visible);
+            }
+        }
+
+        // Double-click opens Rename & Metadata dialog
+        grid.DoubleTapped([weakThis, weakTab](auto&&, const WUX::Input::DoubleTappedRoutedEventArgs& e) {
+            if (auto page = weakThis.get())
+            {
+                if (auto t = weakTab.get())
+                {
+                    page->_ShowTabRenameMetadataDialog(t);
+                    e.Handled(true);
                 }
             }
         });
 
-        grid.Children().Append(closeBtn);
+        // Close handler captures weakTab directly (no linear scan)
+        closeBtn.Click([weakThis, weakTab](auto&&, auto&&) {
+            auto page = weakThis.get();
+            auto t = weakTab.get();
+            if (page && t)
+            {
+                page->_HandleCloseTabRequested(*t);
+            }
+        });
 
-        // Right-click context menu with color picker
+        // Right-click context menu — every action targets the clicked tab
         auto contextMenu = WUX::Controls::MenuFlyout();
+
+        auto renameItem = WUX::Controls::MenuFlyoutItem();
+        renameItem.Text(L"Rename & Metadata...");
+        WUX::Controls::FontIcon renameIcon;
+        renameIcon.FontFamily(WUX::Media::FontFamily{ L"Segoe Fluent Icons, Segoe MDL2 Assets" });
+        renameIcon.Glyph(L"\xE8AC");
+        renameItem.Icon(renameIcon);
+        renameItem.Click([weakThis, weakTab](auto&&, auto&&) {
+            if (auto page = weakThis.get())
+            {
+                if (auto t = weakTab.get())
+                {
+                    page->_ShowTabRenameMetadataDialog(t);
+                }
+            }
+        });
+        contextMenu.Items().Append(renameItem);
+
         auto colorMenuItem = WUX::Controls::MenuFlyoutItem();
         colorMenuItem.Text(L"Set Tab Color...");
         WUX::Controls::FontIcon colorIcon;
         colorIcon.FontFamily(WUX::Media::FontFamily{ L"Segoe Fluent Icons, Segoe MDL2 Assets" });
         colorIcon.Glyph(L"\xE790");
         colorMenuItem.Icon(colorIcon);
-        auto gridWeak = winrt::make_weak(grid);
-        colorMenuItem.Click([weakThis, gridWeak](auto&&, auto&&) {
+        colorMenuItem.Click([weakThis, weakTab, w](auto&&, auto&&) {
             if (auto page = weakThis.get())
             {
-                auto selectedIdx = page->_verticalTabListView.SelectedIndex();
-                if (selectedIdx >= 0 && selectedIdx < gsl::narrow_cast<int32_t>(page->_tabs.Size()))
+                if (auto t = weakTab.get())
                 {
-                    auto selectedTab = page->_tabs.GetAt(selectedIdx);
-                    if (auto selectedTabImpl = _GetTabImpl(selectedTab))
+                    if (!page->_tabColorPicker)
                     {
-                        if (!page->_tabColorPicker)
-                        {
-                            page->_tabColorPicker = winrt::make<ColorPickupFlyout>();
-                        }
-
-                        // AttachColorPicker wires events and calls ShowAt(TabViewItem())
-                        // which is invisible in vertical mode — so we immediately re-show
-                        // on the sidebar grid item
-                        selectedTabImpl->AttachColorPicker(page->_tabColorPicker);
-                        page->_tabColorPicker.Hide();
-
-                        if (auto g = gridWeak.get())
-                        {
-                            page->_tabColorPicker.ShowAt(g);
-                        }
+                        page->_tabColorPicker = winrt::make<ColorPickupFlyout>();
                     }
+                    t->AttachColorPicker(page->_tabColorPicker, w->rootGrid);
                 }
             }
         });
         contextMenu.Items().Append(colorMenuItem);
 
-        // Move Up menu item
         auto moveUpItem = WUX::Controls::MenuFlyoutItem();
         moveUpItem.Text(L"Move Up");
         WUX::Controls::FontIcon upIcon;
         upIcon.FontFamily(WUX::Media::FontFamily{ L"Segoe Fluent Icons, Segoe MDL2 Assets" });
         upIcon.Glyph(L"\xE74A");
         moveUpItem.Icon(upIcon);
-        moveUpItem.Click([weakThis](auto&&, auto&&) {
+        moveUpItem.Click([weakThis, weakTab](auto&&, auto&&) {
             if (auto page = weakThis.get())
             {
-                auto selectedIdx = page->_verticalTabListView.SelectedIndex();
-                if (selectedIdx > 0 && selectedIdx < gsl::narrow_cast<int32_t>(page->_tabs.Size()))
+                if (auto t = weakTab.get())
                 {
-                    page->_rearranging = true;
-
-                    // Swap in the tab list
-                    auto tab = page->_tabs.GetAt(selectedIdx);
-                    page->_tabs.RemoveAt(selectedIdx);
-                    page->_tabs.InsertAt(selectedIdx - 1, tab);
-
-                    // Swap in the TabView (horizontal, keeps content pane mapping correct)
-                    auto tabViewItem = tab.TabViewItem();
-                    uint32_t tvIdx = 0;
-                    if (page->_tabView.TabItems().IndexOf(tabViewItem, tvIdx) && tvIdx > 0)
-                    {
-                        page->_tabView.TabItems().RemoveAt(tvIdx);
-                        page->_tabView.TabItems().InsertAt(tvIdx - 1, tabViewItem);
-                    }
-
-                    // Swap in the sidebar ListView
-                    auto items = page->_verticalTabListView.Items();
-                    auto item = items.GetAt(selectedIdx);
-                    items.RemoveAt(selectedIdx);
-                    items.InsertAt(selectedIdx - 1, item);
-
-                    page->_verticalTabListView.SelectedIndex(selectedIdx - 1);
-                    page->_rearranging = false;
+                    page->_MoveTabInSidebar(t, -1);
                 }
             }
         });
         contextMenu.Items().Append(moveUpItem);
 
-        // Move Down menu item
         auto moveDownItem = WUX::Controls::MenuFlyoutItem();
         moveDownItem.Text(L"Move Down");
         WUX::Controls::FontIcon downIcon;
         downIcon.FontFamily(WUX::Media::FontFamily{ L"Segoe Fluent Icons, Segoe MDL2 Assets" });
         downIcon.Glyph(L"\xE74B");
         moveDownItem.Icon(downIcon);
-        moveDownItem.Click([weakThis](auto&&, auto&&) {
+        moveDownItem.Click([weakThis, weakTab](auto&&, auto&&) {
             if (auto page = weakThis.get())
             {
-                auto selectedIdx = page->_verticalTabListView.SelectedIndex();
-                if (selectedIdx >= 0 && selectedIdx < gsl::narrow_cast<int32_t>(page->_tabs.Size()) - 1)
+                if (auto t = weakTab.get())
                 {
-                    page->_rearranging = true;
-
-                    // Swap in the tab list
-                    auto tab = page->_tabs.GetAt(selectedIdx);
-                    page->_tabs.RemoveAt(selectedIdx);
-                    page->_tabs.InsertAt(selectedIdx + 1, tab);
-
-                    // Swap in the TabView (horizontal, keeps content pane mapping correct)
-                    auto tabViewItem = tab.TabViewItem();
-                    uint32_t tvIdx = 0;
-                    if (page->_tabView.TabItems().IndexOf(tabViewItem, tvIdx) && tvIdx < page->_tabView.TabItems().Size() - 1)
-                    {
-                        page->_tabView.TabItems().RemoveAt(tvIdx);
-                        page->_tabView.TabItems().InsertAt(tvIdx + 1, tabViewItem);
-                    }
-
-                    // Swap in the sidebar ListView
-                    auto items = page->_verticalTabListView.Items();
-                    auto item = items.GetAt(selectedIdx);
-                    items.RemoveAt(selectedIdx);
-                    items.InsertAt(selectedIdx + 1, item);
-
-                    page->_verticalTabListView.SelectedIndex(selectedIdx + 1);
-                    page->_rearranging = false;
+                    page->_MoveTabInSidebar(t, +1);
                 }
             }
         });
         contextMenu.Items().Append(moveDownItem);
 
+        auto duplicateItem = WUX::Controls::MenuFlyoutItem();
+        duplicateItem.Text(L"Duplicate Tab");
+        WUX::Controls::FontIcon dupIcon;
+        dupIcon.FontFamily(WUX::Media::FontFamily{ L"Segoe Fluent Icons, Segoe MDL2 Assets" });
+        dupIcon.Glyph(L"\xF5ED");
+        duplicateItem.Icon(dupIcon);
+        duplicateItem.Click([weakThis, weakTab](auto&&, auto&&) {
+            if (auto page = weakThis.get())
+            {
+                if (auto t = weakTab.get())
+                {
+                    page->_DuplicateTab(*t);
+                }
+            }
+        });
+        contextMenu.Items().Append(duplicateItem);
+
+        auto adoptItem = WUX::Controls::MenuFlyoutItem();
+        adoptItem.Text(L"Adopt as Managed Agent");
+        WUX::Controls::FontIcon adoptIcon;
+        adoptIcon.FontFamily(WUX::Media::FontFamily{ L"Segoe Fluent Icons, Segoe MDL2 Assets" });
+        adoptIcon.Glyph(L"\xE99A");
+        adoptItem.Icon(adoptIcon);
+        adoptItem.Click([weakThis, weakTab](auto&&, auto&&) {
+            if (auto page = weakThis.get())
+            {
+                if (auto t = weakTab.get())
+                {
+                    t->SetManagedAgent(true);
+                    page->_SaveManagedAgentsManifest();
+                    page->_PollLiveTelemetry();
+                }
+            }
+        });
+        contextMenu.Items().Append(adoptItem);
+
+        auto detachItem = WUX::Controls::MenuFlyoutItem();
+        detachItem.Text(L"Detach from Managed Restore");
+        WUX::Controls::FontIcon detachIcon;
+        detachIcon.FontFamily(WUX::Media::FontFamily{ L"Segoe Fluent Icons, Segoe MDL2 Assets" });
+        detachIcon.Glyph(L"\xE8CD");
+        detachItem.Icon(detachIcon);
+        detachItem.Click([weakThis, weakTab](auto&&, auto&&) {
+            if (auto page = weakThis.get())
+            {
+                if (auto t = weakTab.get())
+                {
+                    t->SetManagedAgent(false);
+                    page->_SaveManagedAgentsManifest();
+                }
+            }
+        });
+        contextMenu.Items().Append(detachItem);
+
+        contextMenu.Opening([weakTab, adoptItem, detachItem](auto&&, auto&&) {
+            if (auto t = weakTab.get())
+            {
+                const bool m = t->IsManagedAgent();
+                adoptItem.Visibility(m ? WUX::Visibility::Collapsed : WUX::Visibility::Visible);
+                detachItem.Visibility(m ? WUX::Visibility::Visible : WUX::Visibility::Collapsed);
+            }
+        });
+
+        contextMenu.Items().Append(WUX::Controls::MenuFlyoutSeparator());
+
+        auto closeItem = WUX::Controls::MenuFlyoutItem();
+        closeItem.Text(L"Close Tab");
+        WUX::Controls::FontIcon closeIcon;
+        closeIcon.FontFamily(WUX::Media::FontFamily{ L"Segoe Fluent Icons, Segoe MDL2 Assets" });
+        closeIcon.Glyph(L"\xE711");
+        closeItem.Icon(closeIcon);
+        closeItem.Click([weakThis, weakTab](auto&&, auto&&) {
+            if (auto page = weakThis.get())
+            {
+                if (auto t = weakTab.get())
+                {
+                    page->_HandleCloseTabRequested(*t);
+                }
+            }
+        });
+        contextMenu.Items().Append(closeItem);
+
         grid.ContextFlyout(contextMenu);
 
-        _verticalTabListView.Items().InsertAt(index, grid);
+        // Register entry and rebuild accordion/grouped sidebar
+        _verticalTabEntries.push_back(VerticalTabEntry{ weakTab, grid, refreshVisuals });
+        _RebuildVerticalTabSidebar();
 
-        // Listen for title and status changes on the tab
-        tab.PropertyChanged([weakThis](auto&&, const WUX::Data::PropertyChangedEventArgs& args) {
-            auto page = weakThis.get();
-            if (!page)
-                return;
-
-            const auto propName = args.PropertyName();
-
-            if (propName == L"Title")
+        auto refreshCurrentIndent = [weakThis, weakTab, refreshVisuals]() {
+            bool indented = false;
+            if (auto page = weakThis.get())
             {
-                // Update all titles to match current tab titles
-                for (uint32_t i = 0; i < page->_tabs.Size() && i < page->_verticalTabListView.Items().Size(); i++)
+                indented = (page->_sidebarGroupMode != SidebarGroupMode::Flat);
+            }
+            refreshVisuals(indented);
+        };
+
+        // Subscribe directly to tab events
+        tabImpl->TabColorChanged([refreshCurrentIndent]() {
+            refreshCurrentIndent();
+        });
+        tabImpl->TabMetadataChanged([weakThis, refreshCurrentIndent]() {
+            refreshCurrentIndent();
+            if (auto page = weakThis.get())
+            {
+                if (!page->_rebuildingSidebar)
                 {
-                    auto t = page->_tabs.GetAt(i);
-                    if (auto itemGrid = page->_verticalTabListView.Items().GetAt(i).try_as<WUX::Controls::Grid>())
+                    page->_RebuildVerticalTabSidebar();
+                }
+            }
+        });
+        tabImpl->TabGitHubRefsChanged([weakThis]() {
+            if (auto page = weakThis.get())
+            {
+                if (!page->_rebuildingSidebar)
+                {
+                    page->_RebuildVerticalTabSidebar();
+                }
+            }
+        });
+        tab.PropertyChanged([refreshCurrentIndent](auto&&, const WUX::Data::PropertyChangedEventArgs& args) {
+            if (args.PropertyName() == L"Title")
+            {
+                // Update title text and tooltip in-place only — never rebuild/clear the ListView
+                // on dynamic terminal title ticks (avoids flashing during agent spinners).
+                refreshCurrentIndent();
+            }
+        });
+
+        auto triggerBellFlash = [weakThis, w, refreshCurrentIndent]() {
+            if (auto page = weakThis.get())
+            {
+                page->_FlashSidebarForBell();
+            }
+            w->bellIcon.Visibility(WUX::Visibility::Visible);
+            w->bellFlashTicks = 6;
+            w->rootGrid.Background(WUX::Media::SolidColorBrush{ Windows::UI::ColorHelper::FromArgb(145, 251, 191, 36) });
+            w->rootGrid.BorderBrush(WUX::Media::SolidColorBrush{ Windows::UI::ColorHelper::FromArgb(255, 251, 191, 36) });
+            if (!w->bellFlashTimer)
+            {
+                w->bellFlashTimer = WUX::DispatcherTimer();
+                w->bellFlashTimer.Interval(std::chrono::milliseconds(220));
+                w->bellFlashTimer.Tick([w, refreshCurrentIndent](auto&&, auto&&) {
+                    if (w->bellFlashTicks > 0)
                     {
-                        for (auto&& child : itemGrid.Children())
+                        --w->bellFlashTicks;
+                    }
+                    if (w->bellFlashTicks == 0)
+                    {
+                        w->bellFlashTimer.Stop();
+                        refreshCurrentIndent();
+                        return;
+                    }
+                    const bool bright = (w->bellFlashTicks % 2) == 0;
+                    w->rootGrid.Background(WUX::Media::SolidColorBrush{
+                        Windows::UI::ColorHelper::FromArgb(bright ? 145 : 40, 251, 191, 36) });
+                    w->rootGrid.BorderBrush(WUX::Media::SolidColorBrush{
+                        Windows::UI::ColorHelper::FromArgb(bright ? 255 : 140, 251, 191, 36) });
+                });
+            }
+            w->bellFlashTimer.Start();
+        };
+
+        tabImpl->TabRaiseVisualBell([triggerBellFlash]() {
+            triggerBellFlash();
+        });
+
+        auto status = tabImpl->TabStatus();
+        status.PropertyChanged([weakTab, w, refreshCurrentIndent, triggerBellFlash](auto&&, const WUX::Data::PropertyChangedEventArgs& args) {
+            auto t = weakTab.get();
+            if (!t)
+            {
+                return;
+            }
+            const auto propName = args.PropertyName();
+            if (propName == L"IsProgressRingActive" || propName == L"IsProgressRingIndeterminate")
+            {
+                refreshCurrentIndent();
+            }
+            else if (propName == L"TabColorIndicator")
+            {
+                refreshCurrentIndent();
+            }
+            else if (propName == L"BellIndicator")
+            {
+                if (t->TabStatus().BellIndicator())
+                {
+                    triggerBellFlash();
+                }
+                else
+                {
+                    w->bellFlashTicks = 0;
+                    if (w->bellFlashTimer)
+                    {
+                        w->bellFlashTimer.Stop();
+                    }
+                    refreshCurrentIndent();
+                }
+            }
+        });
+    }
+
+    void TerminalPage::_FlashSidebarForBell()
+    {
+        auto sidebar = this->VerticalTabSidebar();
+        if (!sidebar)
+        {
+            return;
+        }
+        _sidebarBellFlashTicks = 4;
+        sidebar.BorderThickness(WUX::ThicknessHelper::FromUniformLength(2));
+        sidebar.BorderBrush(WUX::Media::SolidColorBrush{ Windows::UI::ColorHelper::FromArgb(255, 251, 191, 36) });
+
+        if (!_sidebarBellFlashTimer)
+        {
+            _sidebarBellFlashTimer = WUX::DispatcherTimer();
+            _sidebarBellFlashTimer.Interval(std::chrono::milliseconds(220));
+            auto weakThis = get_weak();
+            _sidebarBellFlashTimer.Tick([weakThis](auto&&, auto&&) {
+                auto p = weakThis.get();
+                if (!p)
+                {
+                    return;
+                }
+                auto sb = p->VerticalTabSidebar();
+                if (!sb)
+                {
+                    p->_sidebarBellFlashTimer.Stop();
+                    return;
+                }
+                if (p->_sidebarBellFlashTicks > 0)
+                {
+                    --p->_sidebarBellFlashTicks;
+                }
+                if (p->_sidebarBellFlashTicks == 0)
+                {
+                    p->_sidebarBellFlashTimer.Stop();
+                    sb.BorderThickness(WUX::ThicknessHelper::FromUniformLength(0));
+                    sb.BorderBrush(WUX::Media::SolidColorBrush{ Windows::UI::Colors::Transparent() });
+                    return;
+                }
+                const bool bright = (p->_sidebarBellFlashTicks % 2) == 0;
+                sb.BorderBrush(WUX::Media::SolidColorBrush{
+                    Windows::UI::ColorHelper::FromArgb(bright ? 255 : 90, 251, 191, 36) });
+            });
+        }
+        _sidebarBellFlashTimer.Start();
+    }
+
+    namespace
+    {
+        std::filesystem::path getManagedAgentsConfigPath()
+        {
+            try
+            {
+                const auto localFolder = Windows::Storage::ApplicationData::Current().LocalFolder().Path();
+                return std::filesystem::path{ std::wstring_view{ localFolder } } / L"managed-agents.cfg";
+            }
+            catch (...)
+            {
+                wchar_t* lad = nullptr;
+                size_t len = 0;
+                if (_wdupenv_s(&lad, &len, L"LOCALAPPDATA") == 0 && lad)
+                {
+                    std::filesystem::path p = std::filesystem::path(lad) / L"TabbedTerminal" / L"managed-agents.cfg";
+                    std::free(lad);
+                    return p;
+                }
+                return {};
+            }
+        }
+        std::wstring escapeManifestField(std::wstring_view raw)
+        {
+            std::wstring out;
+            out.reserve(raw.size() + 8);
+            for (const wchar_t ch : raw)
+            {
+                if (ch == L'\\') out += L"\\\\";
+                else if (ch == L'\t') out += L"\\t";
+                else if (ch == L'\n') out += L"\\n";
+                else if (ch == L'\r') out += L"\\r";
+                else out.push_back(ch);
+            }
+            return out;
+        }
+
+        std::wstring unescapeManifestField(std::wstring_view raw)
+        {
+            std::wstring out;
+            out.reserve(raw.size());
+            for (size_t i = 0; i < raw.size(); ++i)
+            {
+                if (raw[i] == L'\\' && i + 1 < raw.size())
+                {
+                    const wchar_t n = raw[++i];
+                    if (n == L't') out.push_back(L'\t');
+                    else if (n == L'n') out.push_back(L'\n');
+                    else if (n == L'r') out.push_back(L'\r');
+                    else out.push_back(n);
+                }
+                else
+                {
+                    out.push_back(raw[i]);
+                }
+            }
+            return out;
+        }
+    }
+
+    void TerminalPage::_LoadManagedAgentsManifest()
+    {
+        if (_managedManifestLoaded)
+        {
+            return;
+        }
+        _managedManifestLoaded = true;
+        _pendingManagedRestores.clear();
+        try
+        {
+            const auto path = getManagedAgentsConfigPath();
+            if (path.empty() || !std::filesystem::exists(path))
+            {
+                return;
+            }
+            std::wifstream in(path);
+            std::wstring line;
+            while (std::getline(in, line))
+            {
+                if (!line.empty() && line.back() == L'\r') line.pop_back();
+                std::vector<std::wstring> cols;
+                size_t pos = 0;
+                while (true)
+                {
+                    const auto tabPos = line.find(L'\t', pos);
+                    if (tabPos == std::wstring::npos)
+                    {
+                        cols.push_back(unescapeManifestField(line.substr(pos)));
+                        break;
+                    }
+                    cols.push_back(unescapeManifestField(line.substr(pos, tabPos - pos)));
+                    pos = tabPos + 1;
+                }
+                if (cols.size() < 9) continue;
+                ManagedAgentRecord rec{};
+                rec.tabIndex = static_cast<uint32_t>(_wtoi(cols[0].c_str()));
+                rec.agentShort = cols[1];
+                rec.sessionId = cols[2];
+                rec.yolo = (cols[3] == L"1");
+                rec.worktreePath = cols[4];
+                rec.repoSlug = cols[5];
+                rec.issue = cols[6];
+                rec.swarmGroup = cols[7];
+                rec.customTitle = cols[8];
+                if (!rec.agentShort.empty())
+                {
+                    _pendingManagedRestores.push_back(std::move(rec));
+                }
+            }
+        }
+        catch (...) {}
+    }
+
+    void TerminalPage::_SaveManagedAgentsManifest() const
+    {
+        try
+        {
+            const auto path = getManagedAgentsConfigPath();
+            if (path.empty()) return;
+            std::error_code ec;
+            std::filesystem::create_directories(path.parent_path(), ec);
+            std::wofstream out(path, std::ios::trunc);
+            if (!out.is_open()) return;
+            for (uint32_t i = 0; i < _tabs.Size(); ++i)
+            {
+                auto t = _GetTabImpl(_tabs.GetAt(i));
+                if (!t || !t->IsManagedAgent()) continue;
+                const std::wstring agent = t->GetBoundAgentShort().empty()
+                                               ? std::wstring{ t->GetEffectiveAgentCommand() }
+                                               : t->GetBoundAgentShort();
+                if (agent.empty()) continue;
+                const std::wstring folder = !t->GetWorkingFolderOverride().empty()
+                                                ? std::wstring{ t->GetWorkingFolderOverride() }
+                                                : (!t->GetLiveWorkingFolder().empty()
+                                                       ? std::wstring{ t->GetLiveWorkingFolder() }
+                                                       : std::wstring{ t->GetEffectiveWorkingFolder() });
+                out << i << L"\t"
+                    << escapeManifestField(agent) << L"\t"
+                    << escapeManifestField(t->GetBoundSessionId()) << L"\t"
+                    << (t->GetBoundSessionYolo() ? L"1" : L"0") << L"\t"
+                    << escapeManifestField(folder) << L"\t"
+                    << escapeManifestField(t->GetLiveRepoSlug()) << L"\t"
+                    << escapeManifestField(std::wstring{ t->GetWorkingIssue() }) << L"\t"
+                    << escapeManifestField(std::wstring{ t->GetGroupName() }) << L"\t"
+                    << escapeManifestField(std::wstring{ t->GetTabText() }) << L"\n";
+            }
+        }
+        catch (...) {}
+    }
+
+    void TerminalPage::_ApplyPendingManagedRestores()
+    {
+        _LoadManagedAgentsManifest();
+        if (_pendingManagedRestores.empty() || _tabs.Size() == 0)
+        {
+            return;
+        }
+        std::unordered_set<uint32_t> matchedTabs;
+        bool anyApplied = false;
+        for (const auto& rec : _pendingManagedRestores)
+        {
+            winrt::com_ptr<Tab> target{ nullptr };
+            // 1. Exact session ID match in tab commandline
+            if (!rec.sessionId.empty())
+            {
+                const auto wantLow = AgentSessionEnumerator::detail::ToLowerW(rec.sessionId);
+                for (uint32_t i = 0; i < _tabs.Size(); ++i)
+                {
+                    if (matchedTabs.count(i)) continue;
+                    auto t = _GetTabImpl(_tabs.GetAt(i));
+                    if (!t) continue;
+                    if (const auto ctrl = t->GetActiveTerminalControl())
+                    {
+                        if (const auto st = ctrl.Settings())
                         {
-                            if (auto tb = child.try_as<WUX::Controls::TextBlock>())
+                            const auto cmdLow = AgentSessionEnumerator::detail::ToLowerW(std::wstring{ st.Commandline() });
+                            if (cmdLow.find(wantLow) != std::wstring::npos)
                             {
-                                tb.Text(t.Title());
+                                target = t;
+                                matchedTabs.insert(i);
                                 break;
                             }
                         }
                     }
                 }
             }
-        });
-
-        // Listen to TabStatus changes for spinner and color
-        if (tabImpl)
-        {
-            auto status = tabImpl->TabStatus();
-            auto spinnerWeak = winrt::make_weak(spinner);
-            auto colorBarWeak = winrt::make_weak(colorBar);
-
-            status.PropertyChanged([weakThis, spinnerWeak, colorBarWeak](auto&&, const WUX::Data::PropertyChangedEventArgs& args) {
-                auto page = weakThis.get();
-                if (!page)
-                    return;
-
-                const auto propName = args.PropertyName();
-
-                if (propName == L"IsProgressRingActive" || propName == L"IsProgressRingIndeterminate")
+            // 2. Fallback to tabIndex if agent matches
+            if (!target && rec.tabIndex < _tabs.Size() && !matchedTabs.count(rec.tabIndex))
+            {
+                auto t = _GetTabImpl(_tabs.GetAt(rec.tabIndex));
+                if (t)
                 {
-                    if (auto sp = spinnerWeak.get())
+                    const auto effLow = AgentSessionEnumerator::detail::ToLowerW(std::wstring{ t->GetEffectiveAgentCommand() });
+                    if (effLow.find(AgentSessionEnumerator::detail::ToLowerW(rec.agentShort)) != std::wstring::npos)
                     {
-                        // Find which tab this belongs to and get its status
-                        auto items = page->_verticalTabListView.Items();
-                        for (uint32_t i = 0; i < page->_tabs.Size() && i < items.Size(); i++)
+                        target = t;
+                        matchedTabs.insert(rec.tabIndex);
+                    }
+                }
+            }
+            if (!target) continue;
+            target->SetManagedAgent(true);
+            target->SetBoundAgentSession(rec.agentShort, rec.sessionId, rec.yolo);
+            target->SetTabMetadata(winrt::hstring{ rec.issue },
+                                   winrt::hstring{ rec.worktreePath },
+                                   winrt::hstring{ rec.agentShort },
+                                   winrt::hstring{ rec.swarmGroup });
+            if (!rec.customTitle.empty())
+            {
+                target->SetTabText(winrt::hstring{ rec.customTitle });
+            }
+            if (!rec.repoSlug.empty() || !rec.worktreePath.empty())
+            {
+                target->UpdateLiveTelemetry({}, {}, false, {}, rec.worktreePath, rec.repoSlug);
+            }
+            anyApplied = true;
+        }
+        _pendingManagedRestores.clear();
+        if (anyApplied)
+        {
+            _RebuildVerticalTabSidebar();
+        }
+    }
+
+    void TerminalPage::_ScheduleStartupTelemetrySettle()
+    {
+        if (_startupSettled)
+        {
+            _StartLiveTelemetryTimer();
+            return;
+        }
+        if (!_startupSettleTimer)
+        {
+            _startupSettleTimer = WUX::DispatcherTimer();
+            _startupSettleTimer.Interval(std::chrono::seconds(6));
+            auto weakThis = get_weak();
+            _startupSettleTimer.Tick([weakThis](auto&&, auto&&) {
+                auto p = weakThis.get();
+                if (!p) return;
+                p->_startupSettleTimer.Stop();
+                p->_startupSettled = true;
+                p->_ApplyPendingManagedRestores();
+                Tab::SetGitHubRefCaptureEnabled(true);
+                p->_PollLiveTelemetry();
+                p->_StartLiveTelemetryTimer();
+            });
+        }
+        _startupSettleTimer.Stop();
+        _startupSettleTimer.Start();
+    }
+
+    void TerminalPage::_StartLiveTelemetryTimer()
+    {
+        if (_liveTelemetryTimer)
+        {
+            return;
+        }
+        _liveTelemetryTimer = WUX::DispatcherTimer();
+        _liveTelemetryTimer.Interval(std::chrono::seconds(2));
+        auto weakThis = get_weak();
+        _liveTelemetryTimer.Tick([weakThis](auto&&, auto&&) {
+            if (auto p = weakThis.get())
+            {
+                p->_PollLiveTelemetry();
+            }
+        });
+        _liveTelemetryTimer.Start();
+    }
+
+    void TerminalPage::_PollLiveTelemetry()
+    {
+        if (_tabs.Size() == 0 || _liveTelemetryInFlight->exchange(true))
+        {
+            return;
+        }
+
+        auto normalizeAgentShortLocal = [](std::wstring_view raw) -> std::wstring {
+            const auto lower = AgentSessionEnumerator::detail::ToLowerW(raw);
+            if (lower == L"grok" || lower.find(L"grok") != std::wstring::npos) return L"grok";
+            if (lower == L"agy" || lower.find(L"antigravity") != std::wstring::npos) return L"agy";
+            if (lower == L"opencode" || lower.find(L"opencode") != std::wstring::npos) return L"opencode";
+            if (lower == L"codex" || lower.find(L"codex") != std::wstring::npos) return L"codex";
+            if (lower == L"copilot" || lower.find(L"copilot") != std::wstring::npos) return L"copilot";
+            if (lower == L"claude" || lower.find(L"claude") != std::wstring::npos) return L"claude";
+            return {};
+        };
+
+        struct TabSnapshot
+        {
+            winrt::weak_ref<Tab> weakTab;
+            std::wstring agentShort;
+            std::wstring boundId;
+            std::wstring cmdline;
+            std::wstring folder;
+            std::wstring issue;
+            std::wstring title;
+            std::wstring customTitle;
+            bool hasFolderOverride{ false };
+            bool isManaged{ false };
+            int64_t procStartEpoch{ 0 };
+        };
+
+        struct TabTelemetryUpdate
+        {
+            winrt::weak_ref<Tab> weakTab;
+            std::wstring resolvedAgent;
+            std::wstring resolvedSessionId;
+            bool forceRebind{ false };
+            std::wstring model;
+            std::wstring gitBranch;
+            std::wstring worktreeName;
+            bool isWorktree{ false };
+            std::wstring liveFolder;
+            std::wstring repoSlug;
+            bool isAgent{ false };
+            AgentSessionEnumerator::AgentTurnState dbTurnState{ AgentSessionEnumerator::AgentTurnState::Unknown };
+            bool hasGitStatus{ false };
+            int trackedChanges{ 0 };
+            int untrackedChanges{ 0 };
+            std::vector<Tab::TabGitFileChange> changedFiles;
+        };
+
+        std::vector<TabSnapshot> snaps;
+        snaps.reserve(_tabs.Size());
+        bool anyAgent = false;
+
+        for (auto tab : _tabs)
+        {
+            auto t = _GetTabImpl(tab);
+            if (!t) continue;
+            TabSnapshot s{};
+            s.weakTab = t->get_weak();
+            s.agentShort = t->GetBoundAgentShort();
+            s.boundId = t->GetBoundSessionId();
+            if (const auto pane = t->GetActivePane())
+            {
+                if (const auto ctrl = pane->GetTerminalControl())
+                {
+                    if (const auto st = ctrl.Settings())
+                    {
+                        s.cmdline = std::wstring{ st.Commandline() };
+                    }
+                    if (const auto conn = ctrl.Connection())
+                    {
+                        if (const auto pty = conn.try_as<winrt::Microsoft::Terminal::TerminalConnection::ConptyConnection>())
                         {
-                            if (auto itemGrid = items.GetAt(i).try_as<WUX::Controls::Grid>())
+                            const uint64_t procHandle = pty.RootProcessHandle();
+                            if (procHandle != 0)
                             {
-                                for (auto&& child : itemGrid.Children())
+                                FILETIME ftCreate{}, ftExit{}, ftKernel{}, ftUser{};
+                                if (GetProcessTimes(reinterpret_cast<HANDLE>(procHandle), &ftCreate, &ftExit, &ftKernel, &ftUser))
                                 {
-                                    if (child.try_as<Microsoft::UI::Xaml::Controls::ProgressRing>() == sp)
+                                    ULARGE_INTEGER ui{};
+                                    ui.LowPart = ftCreate.dwLowDateTime;
+                                    ui.HighPart = ftCreate.dwHighDateTime;
+                                    constexpr uint64_t kWinToUnix100ns = 116444736000000000ULL;
+                                    if (ui.QuadPart > kWinToUnix100ns)
                                     {
-                                        auto t = page->_tabs.GetAt(i);
-                                        if (auto tImpl = _GetTabImpl(t))
-                                        {
-                                            auto st = tImpl->TabStatus();
-                                            sp.IsActive(st.IsProgressRingActive());
-                                            sp.IsIndeterminate(st.IsProgressRingIndeterminate());
-                                            sp.Visibility(st.IsProgressRingActive() ? WUX::Visibility::Visible : WUX::Visibility::Collapsed);
-                                        }
-                                        return;
+                                        s.procStartEpoch = static_cast<int64_t>((ui.QuadPart - kWinToUnix100ns) / 10000000ULL);
                                     }
                                 }
                             }
                         }
                     }
                 }
-                else if (propName == L"TabColorIndicator")
+            }
+            if (s.agentShort.empty())
+            {
+                s.agentShort = normalizeAgentShortLocal(t->GetEffectiveAgentCommand());
+            }
+            if (s.agentShort.empty())
+            {
+                s.agentShort = normalizeAgentShortLocal(s.cmdline);
+            }
+            if (!s.agentShort.empty())
+            {
+                anyAgent = true;
+                if (s.boundId.empty())
                 {
-                    if (auto cb = colorBarWeak.get())
+                    s.boundId = AgentSessionEnumerator::ExtractSessionIdFromCommandline(s.agentShort, s.cmdline);
+                }
+            }
+            s.folder = std::wstring{ t->GetEffectiveWorkingFolder() };
+            s.issue = std::wstring{ t->GetWorkingIssue() };
+            s.title = std::wstring{ t->Title() };
+            s.customTitle = std::wstring{ t->GetTabText() };
+            s.hasFolderOverride = !t->GetWorkingFolderOverride().empty();
+            s.isManaged = t->IsManagedAgent();
+            snaps.push_back(std::move(s));
+        }
+
+        auto inFlight = _liveTelemetryInFlight;
+        auto weakThis = get_weak();
+        auto dispatcher = Dispatcher();
+
+        std::thread([weakThis, dispatcher, inFlight, snaps = std::move(snaps), anyAgent]() mutable {
+            auto resetFlag = wil::scope_exit([inFlight]() {
+                inFlight->store(false);
+            });
+
+            std::vector<AgentSessionEnumerator::AgentSessionInfo> sessions;
+            if (anyAgent)
+            {
+                sessions = AgentSessionEnumerator::EnumerateAll();
+            }
+
+            std::unordered_set<std::wstring> claimed;
+            std::vector<TabTelemetryUpdate> updates;
+            updates.reserve(snaps.size());
+
+            auto titleMatchesCand = [](std::wstring_view rawTabTitle, std::wstring_view candTitleLow) -> bool {
+                const auto norm = AgentSessionEnumerator::detail::ToLowerW(
+                    AgentSessionEnumerator::NormalizeLiveAgentTitle(rawTabTitle));
+                if (norm.empty() || candTitleLow.empty())
+                {
+                    return false;
+                }
+                static constexpr std::wstring_view kGeneric[] = {
+                    L"grok", L"antigravity", L"opencode", L"codex", L"copilot",
+                    L"claude", L"claude code", L"windows powershell", L"powershell",
+                    L"pwsh", L"command prompt", L"cmd", L"smoofos", L"tabbedterminal",
+                    L"smoofos-grok", L"web", L"chatgpt", L"github", L"pios",
+                };
+                for (const auto g : kGeneric)
+                {
+                    if (norm == g) return false;
+                }
+                const bool hasIssueNum = (norm.find(L'#') != std::wstring::npos);
+                if (!hasIssueNum && norm.size() < 8)
+                {
+                    return false;
+                }
+                return candTitleLow.find(norm) != std::wstring::npos ||
+                       norm.find(candTitleLow) != std::wstring::npos;
+            };
+
+            for (const auto& s : snaps)
+            {
+                TabTelemetryUpdate u{};
+                u.weakTab = s.weakTab;
+                u.liveFolder = s.folder;
+                u.isAgent = !s.agentShort.empty();
+
+                if (s.isManaged && !s.agentShort.empty() && !sessions.empty())
+                {
+                    const auto effFolder = AgentSessionEnumerator::detail::CleanPath(s.folder);
+                    const auto effFolderLow = AgentSessionEnumerator::detail::ToLowerW(effFolder);
+                    const auto effLeafLow = AgentSessionEnumerator::detail::ToLowerW(AgentSessionEnumerator::detail::ShortFolderName(effFolder));
+                    const auto issueLow = AgentSessionEnumerator::detail::ToLowerW(s.issue);
+
+                    const AgentSessionEnumerator::AgentSessionInfo* matched = nullptr;
+                    bool boundDuplicate = false;
+                    if (!s.boundId.empty())
                     {
-                        auto items = page->_verticalTabListView.Items();
-                        for (uint32_t i = 0; i < page->_tabs.Size() && i < items.Size(); i++)
+                        const auto wantId = AgentSessionEnumerator::detail::ToLowerW(s.boundId);
+                        if (claimed.find(wantId) != claimed.end())
                         {
-                            if (auto itemGrid = items.GetAt(i).try_as<WUX::Controls::Grid>())
+                            boundDuplicate = true;
+                        }
+                        else
+                        {
+                            for (const auto& cand : sessions)
                             {
-                                for (auto&& child : itemGrid.Children())
+                                if (AgentSessionEnumerator::detail::ToLowerW(cand.id) == wantId)
                                 {
-                                    if (child.try_as<WUX::Controls::Border>() == cb)
+                                    matched = &cand;
+                                    claimed.insert(wantId);
+                                    break;
+                                }
+                            }
+                            if (matched)
+                            {
+                                const auto mTitleLow = AgentSessionEnumerator::detail::ToLowerW(matched->title);
+                                const auto mIssueLow = AgentSessionEnumerator::detail::ToLowerW(matched->issueHint);
+                                const bool curMatches = (!issueLow.empty() && (mIssueLow == issueLow || mTitleLow.find(issueLow) != std::wstring::npos)) ||
+                                                        titleMatchesCand(s.customTitle, mTitleLow) ||
+                                                        titleMatchesCand(s.title, mTitleLow);
+                                if (!curMatches)
+                                {
+                                    for (const auto& cand : sessions)
                                     {
-                                        auto t = page->_tabs.GetAt(i);
-                                        if (auto tImpl = _GetTabImpl(t))
+                                        if (AgentSessionEnumerator::detail::ToLowerW(cand.agentShort) != s.agentShort) continue;
+                                        const auto cidLow = AgentSessionEnumerator::detail::ToLowerW(cand.id);
+                                        if (claimed.find(cidLow) != claimed.end()) continue;
+                                        const auto cTitleLow = AgentSessionEnumerator::detail::ToLowerW(cand.title);
+                                        const auto cIssueLow = AgentSessionEnumerator::detail::ToLowerW(cand.issueHint);
+                                        if ((!issueLow.empty() && (cIssueLow == issueLow || cTitleLow.find(issueLow) != std::wstring::npos)) ||
+                                            titleMatchesCand(s.customTitle, cTitleLow) ||
+                                            titleMatchesCand(s.title, cTitleLow))
                                         {
-                                            auto tabColor = tImpl->GetTabColor();
-                                            if (tabColor.has_value())
-                                            {
-                                                cb.Background(WUX::Media::SolidColorBrush{ tabColor.value() });
-                                                auto bgColor = tabColor.value();
-                                                bgColor.A = 40;
-                                                itemGrid.Background(WUX::Media::SolidColorBrush{ bgColor });
-                                            }
-                                            else
-                                            {
-                                                cb.Background(WUX::Media::SolidColorBrush{ Windows::UI::Colors::Transparent() });
-                                                itemGrid.Background(WUX::Media::SolidColorBrush{ Windows::UI::Colors::Transparent() });
-                                            }
+                                            claimed.erase(wantId);
+                                            claimed.insert(cidLow);
+                                            matched = &cand;
+                                            u.resolvedAgent = s.agentShort;
+                                            u.resolvedSessionId = cand.id;
+                                            u.forceRebind = true;
+                                            break;
                                         }
-                                        return;
                                     }
+                                }
+                            }
+                        }
+                    }
+                    if (!matched)
+                    {
+                        int bestScore = -1;
+                        for (const auto& cand : sessions)
+                        {
+                            if (AgentSessionEnumerator::detail::ToLowerW(cand.agentShort) != s.agentShort) continue;
+                            const auto idLow = AgentSessionEnumerator::detail::ToLowerW(cand.id);
+                            if (claimed.find(idLow) != claimed.end()) continue;
+
+                            int score = 0;
+                            const auto cTitleLow = AgentSessionEnumerator::detail::ToLowerW(cand.title);
+                            const auto cIssueLow = AgentSessionEnumerator::detail::ToLowerW(cand.issueHint);
+                            const auto cDirLow = AgentSessionEnumerator::detail::ToLowerW(AgentSessionEnumerator::detail::CleanPath(cand.workingDir));
+                            const auto cSrcWsLow = AgentSessionEnumerator::detail::ToLowerW(AgentSessionEnumerator::detail::CleanPath(cand.sourceWorkspaceDir));
+                            const auto cLeafLow = AgentSessionEnumerator::detail::ToLowerW(AgentSessionEnumerator::detail::ShortFolderName(cand.workingDir));
+
+                            if (!issueLow.empty() && (cIssueLow == issueLow || cTitleLow.find(issueLow) != std::wstring::npos))
+                            {
+                                score += 1000;
+                            }
+                            if (titleMatchesCand(s.customTitle, cTitleLow) || titleMatchesCand(s.title, cTitleLow))
+                            {
+                                score += 600;
+                            }
+                            if (!effFolderLow.empty())
+                            {
+                                if (!cDirLow.empty() && cDirLow == effFolderLow) score += 400;
+                                else if (!cSrcWsLow.empty() && cSrcWsLow == effFolderLow) score += 300;
+                                else if (!effLeafLow.empty() && effLeafLow.size() >= 4 && cDirLow.find(effLeafLow) != std::wstring::npos) score += 250;
+                                else if (!effLeafLow.empty() && cLeafLow == effLeafLow) score += 200;
+                            }
+                            if (s.procStartEpoch > 0 && cand.sortEpochSeconds >= s.procStartEpoch - 15)
+                            {
+                                score += 300;
+                            }
+                            if (score > bestScore)
+                            {
+                                bestScore = score;
+                                matched = &cand;
+                            }
+                        }
+                        if (matched && bestScore >= 200)
+                        {
+                            claimed.insert(AgentSessionEnumerator::detail::ToLowerW(matched->id));
+                            u.resolvedAgent = s.agentShort;
+                            u.resolvedSessionId = matched->id;
+                            u.forceRebind = boundDuplicate;
+                        }
+                        else
+                        {
+                            matched = nullptr;
+                        }
+                    }
+
+                    if (matched)
+                    {
+                        u.model = matched->model;
+                        u.gitBranch = matched->gitBranch;
+                        u.dbTurnState = matched->turnState;
+                        if (!matched->workingDir.empty())
+                        {
+                            const auto curGit = AgentSessionEnumerator::ReadGitCheckoutInfo(u.liveFolder);
+                            const bool curIsGit = (!curGit.branch.empty() || curGit.isWorktree);
+                            if (u.liveFolder.empty() || !curIsGit)
+                            {
+                                u.liveFolder = matched->workingDir;
+                            }
+                            else
+                            {
+                                const auto candGit = AgentSessionEnumerator::ReadGitCheckoutInfo(matched->workingDir);
+                                const bool sameRepo = curGit.repoSlug.empty() || candGit.repoSlug.empty() ||
+                                                      (AgentSessionEnumerator::detail::ToLowerW(curGit.repoSlug) ==
+                                                       AgentSessionEnumerator::detail::ToLowerW(candGit.repoSlug));
+                                if (candGit.isWorktree && sameRepo)
+                                {
+                                    u.liveFolder = matched->workingDir;
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // If the tab has an issue label and is still pointing at a main repo,
+                // auto-detect its active worktree under <repo>/.git/worktrees/*
+                if (!s.hasFolderOverride && !s.issue.empty())
+                {
+                    const auto preGit = AgentSessionEnumerator::ReadGitCheckoutInfo(u.liveFolder);
+                    if (!preGit.isWorktree && !preGit.branch.empty())
+                    {
+                        if (const auto wtPath = AgentSessionEnumerator::FindWorktreeForIssue(u.liveFolder, s.issue); !wtPath.empty())
+                        {
+                            u.liveFolder = wtPath;
+                        }
+                    }
+                }
+
+                // Live filesystem .git/HEAD & worktree check always wins over stale DB values
+                const auto gitInfo = AgentSessionEnumerator::ReadGitCheckoutInfo(u.liveFolder);
+                u.repoSlug = gitInfo.repoSlug;
+                if (!gitInfo.branch.empty() || gitInfo.isWorktree)
+                {
+                    u.gitBranch = gitInfo.branch;
+                    u.isWorktree = gitInfo.isWorktree;
+                    u.worktreeName = gitInfo.worktreeName;
+
+                    struct CachedGitTree
+                    {
+                        uint64_t tick{ 0 };
+                        AgentSessionEnumerator::GitWorkingTreeStatus status;
+                    };
+                    static std::mutex s_gitCacheMtx;
+                    static std::unordered_map<std::wstring, CachedGitTree> s_gitCache;
+                    const std::wstring cacheKey = AgentSessionEnumerator::detail::ToLowerW(AgentSessionEnumerator::detail::CleanPath(u.liveFolder));
+                    const uint64_t nowTick = GetTickCount64();
+                    AgentSessionEnumerator::GitWorkingTreeStatus wtStatus;
+                    bool needFetch = true;
+                    {
+                        std::lock_guard<std::mutex> lock(s_gitCacheMtx);
+                        if (auto it = s_gitCache.find(cacheKey); it != s_gitCache.end() && (nowTick - it->second.tick) < 6000)
+                        {
+                            wtStatus = it->second.status;
+                            needFetch = false;
+                        }
+                    }
+                    if (needFetch)
+                    {
+                        wtStatus = AgentSessionEnumerator::ReadGitWorkingTreeStatus(u.liveFolder, 60);
+                        std::lock_guard<std::mutex> lock(s_gitCacheMtx);
+                        s_gitCache[cacheKey] = CachedGitTree{ nowTick, wtStatus };
+                    }
+                    if (wtStatus.valid)
+                    {
+                        u.hasGitStatus = true;
+                        u.trackedChanges = wtStatus.trackedCount;
+                        u.untrackedChanges = wtStatus.untrackedCount;
+                        u.changedFiles.reserve(wtStatus.files.size());
+                        for (const auto& f : wtStatus.files)
+                        {
+                            u.changedFiles.push_back(Tab::TabGitFileChange{ f.statusCode, f.path, f.untracked });
+                        }
+                    }
+                }
+                else
+                {
+                    // Non-git folder: explicitly clear any stale git change badge
+                    u.hasGitStatus = true;
+                    u.trackedChanges = 0;
+                    u.untrackedChanges = 0;
+                    u.changedFiles.clear();
+                }
+
+                updates.push_back(std::move(u));
+            }
+
+            dispatcher.RunAsync(CoreDispatcherPriority::Low, [weakThis, updates = std::move(updates)]() mutable {
+                auto page = weakThis.get();
+                if (!page) return;
+
+                const bool indented = (page->_sidebarGroupMode != SidebarGroupMode::Flat);
+                for (const auto& u : updates)
+                {
+                    auto t = u.weakTab.get();
+                    if (!t) continue;
+                    if (!u.resolvedSessionId.empty() && t->IsManagedAgent() && (u.forceRebind || t->GetBoundSessionId().empty()))
+                    {
+                        const bool yolo = AgentSessionEnumerator::DetectYoloFlag(t->GetEffectiveAgentCommand());
+                        t->SetBoundAgentSession(u.resolvedAgent, u.resolvedSessionId, yolo);
+                        page->_SaveManagedAgentsManifest();
+                    }
+                    Tab::AgentTurnState newTurnState = Tab::AgentTurnState::None;
+                    if (u.isAgent)
+                    {
+                        const uint64_t nowTick = GetTickCount64();
+                        const uint64_t lastTick = t->GetLastPtyOutputTick();
+                        const uint64_t quietMs = (lastTick > 0 && nowTick >= lastTick) ? (nowTick - lastTick) : UINT64_MAX;
+                        const bool ptyWaiting = t->GetPtyLooksWaiting();
+                        const bool hasBell = t->TabStatus().BellIndicator();
+                        const bool progActive = t->TabStatus().IsProgressRingActive();
+
+                        if (u.dbTurnState == AgentSessionEnumerator::AgentTurnState::WaitingOnUser ||
+                            hasBell ||
+                            (ptyWaiting && lastTick > 0 && quietMs >= 1200))
+                        {
+                            newTurnState = Tab::AgentTurnState::WaitingOnUser;
+                        }
+                        else if (progActive ||
+                                 u.dbTurnState == AgentSessionEnumerator::AgentTurnState::Working ||
+                                 (lastTick > 0 && quietMs < 3500))
+                        {
+                            newTurnState = Tab::AgentTurnState::Working;
+                        }
+                        else
+                        {
+                            newTurnState = Tab::AgentTurnState::Completed;
+                        }
+                    }
+                    const bool turnChanged = t->SetLiveTurnState(newTurnState);
+                    const bool teleChanged = t->UpdateLiveTelemetry(u.model, u.gitBranch, u.isWorktree, u.worktreeName, u.liveFolder, u.repoSlug);
+                    const bool gitChanged = u.hasGitStatus
+                                                ? t->UpdateLiveGitChanges(u.trackedChanges, u.untrackedChanges, std::move(u.changedFiles))
+                                                : false;
+                    if (teleChanged || turnChanged || gitChanged)
+                    {
+                        if (gitChanged && page->_expandedTabGitChanges.count(t.get()) > 0)
+                        {
+                            page->_RebuildVerticalTabSidebar();
+                        }
+                        else
+                        {
+                            for (auto& entry : page->_verticalTabEntries)
+                            {
+                                if (auto et = entry.tab.get(); et && et.get() == t.get())
+                                {
+                                    entry.refresh(indented);
+                                    break;
                                 }
                             }
                         }
                     }
                 }
             });
+        }).detach();
+    }
+
+    void TerminalPage::_AssignSwarmIdToAllUngrouped(const std::wstring& swarmId)
+    {
+        const std::wstring trimmed = AgentSessionEnumerator::detail::TrimW(swarmId);
+        if (trimmed.empty())
+        {
+            return;
+        }
+        {
+            const bool prevRebuilding = _rebuildingSidebar;
+            _rebuildingSidebar = true;
+            auto restore = wil::scope_exit([this, prevRebuilding]() {
+                _rebuildingSidebar = prevRebuilding;
+            });
+
+            for (uint32_t i = 0; i < _tabs.Size(); ++i)
+            {
+                if (auto tabImpl = _GetTabImpl(_tabs.GetAt(i)))
+                {
+                    if (tabImpl->GetGroupName().empty())
+                    {
+                        tabImpl->SetGroupName(winrt::hstring{ trimmed });
+                    }
+                }
+            }
+        }
+        _RebuildVerticalTabSidebar();
+    }
+
+    void TerminalPage::_ShowAssignUngroupedSwarmOverlay()
+    {
+        auto weakThis = get_weak();
+        int ungroupedCount = 0;
+        std::vector<std::wstring> existingSwarms;
+        std::unordered_set<std::wstring> seenLow;
+
+        for (uint32_t i = 0; i < _tabs.Size(); ++i)
+        {
+            auto tabImpl = _GetTabImpl(_tabs.GetAt(i));
+            if (!tabImpl)
+            {
+                continue;
+            }
+            const std::wstring g{ tabImpl->GetGroupName() };
+            if (g.empty())
+            {
+                ++ungroupedCount;
+            }
+            else
+            {
+                const auto low = toLowerSidebar(g);
+                if (seenLow.insert(low).second)
+                {
+                    existingSwarms.push_back(g);
+                }
+            }
+        }
+        std::sort(existingSwarms.begin(), existingSwarms.end(), [](const std::wstring& a, const std::wstring& b) {
+            return toLowerSidebar(a) < toLowerSidebar(b);
+        });
+
+        auto panel = WUX::Controls::StackPanel();
+        panel.Spacing(8);
+        panel.MinWidth(420);
+
+        auto desc = WUX::Controls::TextBlock();
+        desc.Text(winrt::hstring{
+            L"Assign a Swarm ID to all " + std::to_wstring(ungroupedCount) + L" ungrouped tab(s):" });
+        desc.FontSize(12);
+        desc.Opacity(0.85);
+        panel.Children().Append(desc);
+
+        auto swarmBox = WUX::Controls::TextBox();
+        swarmBox.PlaceholderText(L"e.g. Swarm-1, PIOS, SmoofOS");
+        panel.Children().Append(swarmBox);
+
+        auto applyNow = [weakThis, swarmBox]() {
+            if (auto p = weakThis.get())
+            {
+                const std::wstring val{ swarmBox.Text() };
+                if (!AgentSessionEnumerator::detail::TrimW(val).empty())
+                {
+                    p->_AssignSwarmIdToAllUngrouped(val);
+                }
+            }
+        };
+
+        swarmBox.KeyDown([weakThis, applyNow](auto&&, const WUX::Input::KeyRoutedEventArgs& e) {
+            if (e.Key() == Windows::System::VirtualKey::Enter)
+            {
+                applyNow();
+                if (auto p = weakThis.get())
+                {
+                    p->_CloseModalOverlay();
+                }
+                e.Handled(true);
+            }
+        });
+
+        if (!existingSwarms.empty())
+        {
+            auto lbl = WUX::Controls::TextBlock();
+            lbl.Text(L"Existing swarms (click to assign immediately):");
+            lbl.FontSize(11);
+            lbl.Opacity(0.7);
+            panel.Children().Append(lbl);
+
+            auto chipRow = WUX::Controls::StackPanel();
+            chipRow.Orientation(WUX::Controls::Orientation::Horizontal);
+            chipRow.Spacing(4);
+            for (const auto& sw : existingSwarms)
+            {
+                auto b = WUX::Controls::Button();
+                b.Content(winrt::box_value(winrt::hstring{ sw }));
+                b.FontSize(11);
+                b.Padding(WUX::ThicknessHelper::FromLengths(8, 2, 8, 2));
+                b.MinHeight(24);
+                b.Click([weakThis, sw](auto&&, auto&&) {
+                    if (auto p = weakThis.get())
+                    {
+                        p->_CloseModalOverlay();
+                        p->_AssignSwarmIdToAllUngrouped(sw);
+                    }
+                });
+                chipRow.Children().Append(b);
+            }
+            panel.Children().Append(chipRow);
+        }
+
+        _ShowModalOverlay(L"Assign Swarm ID to Ungrouped",
+                          panel,
+                          L"Assign All",
+                          applyNow,
+                          L"",
+                          nullptr,
+                          L"Cancel",
+                          swarmBox);
+    }
+
+    void TerminalPage::_SyncVerticalTabSelection()
+    {
+        if (!_verticalTabListView)
+        {
+            return;
+        }
+
+        const auto focusedTab = _GetFocusedTabImpl();
+        int32_t targetIndex = -1;
+        if (focusedTab)
+        {
+            for (size_t i = 0; i < _verticalDisplayTabs.size(); ++i)
+            {
+                if (auto t = _verticalDisplayTabs[i].get(); t && t.get() == focusedTab.get())
+                {
+                    targetIndex = gsl::narrow_cast<int32_t>(i);
+                    break;
+                }
+            }
+        }
+
+        const bool prevSync = _syncingTabSelection;
+        _syncingTabSelection = true;
+        _verticalTabListView.SelectedIndex(targetIndex);
+        _syncingTabSelection = prevSync;
+    }
+
+    void TerminalPage::_RebuildVerticalTabSidebar()
+    {
+        if (!_verticalTabListView || _rebuildingSidebar)
+        {
+            return;
+        }
+
+        _rebuildingSidebar = true;
+        const bool prevSync = _syncingTabSelection;
+        _syncingTabSelection = true;
+        auto cleanup = wil::scope_exit([this, prevSync]() {
+            _syncingTabSelection = prevSync;
+            _rebuildingSidebar = false;
+        });
+
+        // Build lookup of live tab entries matching _tabs
+        std::vector<VerticalTabEntry> aliveEntries;
+        aliveEntries.reserve(_verticalTabEntries.size());
+        std::unordered_map<Tab*, size_t> entryByPtr;
+        for (auto& e : _verticalTabEntries)
+        {
+            if (auto t = e.tab.get())
+            {
+                entryByPtr[t.get()] = aliveEntries.size();
+                aliveEntries.push_back(std::move(e));
+            }
+        }
+        _verticalTabEntries = std::move(aliveEntries);
+
+        struct TabRowItem
+        {
+            winrt::com_ptr<Tab> tab;
+            size_t entryIndex{ 0 };
+            uint32_t originalIndex{ 0 };
+            std::wstring groupKey;
+            std::wstring agent;
+            std::wstring title;
+            std::wstring issue;
+            std::wstring folder;
+        };
+
+        std::vector<TabRowItem> items;
+        items.reserve(_tabs.Size());
+        for (uint32_t i = 0; i < _tabs.Size(); ++i)
+        {
+            const auto tabImpl = _GetTabImpl(_tabs.GetAt(i));
+            if (!tabImpl)
+            {
+                continue;
+            }
+            const auto it = entryByPtr.find(tabImpl.get());
+            if (it == entryByPtr.end())
+            {
+                continue;
+            }
+            TabRowItem row{};
+            row.tab = tabImpl;
+            row.entryIndex = it->second;
+            row.originalIndex = i;
+            row.agent = std::wstring{ tabImpl->GetEffectiveAgentCommand() };
+            row.title = std::wstring{ tabImpl->Title() };
+            row.issue = std::wstring{ tabImpl->GetWorkingIssue() };
+            row.folder = std::wstring{ Tab::FormatShortFolder(tabImpl->GetEffectiveWorkingFolder()) };
+
+            switch (_sidebarGroupMode)
+            {
+            case SidebarGroupMode::ByConsole:
+            {
+                const auto visual = getConsoleVisual(row.agent);
+                row.groupKey = (!row.agent.empty() && std::wstring_view(visual.displayName) == L"Console") ? row.agent : std::wstring{ visual.displayName };
+                break;
+            }
+            case SidebarGroupMode::BySwarm:
+            case SidebarGroupMode::BySwarmIssue:
+            {
+                const auto g = std::wstring{ tabImpl->GetGroupName() };
+                row.groupKey = g.empty() ? L"Ungrouped" : g;
+                break;
+            }
+            case SidebarGroupMode::ByFolder:
+                row.groupKey = row.folder.empty() ? L"No Folder" : row.folder;
+                break;
+            case SidebarGroupMode::Flat:
+            default:
+                row.groupKey.clear();
+                break;
+            }
+            items.push_back(std::move(row));
+        }
+
+        auto sortRows = [this](std::vector<TabRowItem>& vec) {
+            if (_sidebarSortMode == SidebarSortMode::Manual)
+            {
+                return;
+            }
+            std::stable_sort(vec.begin(), vec.end(), [this](const TabRowItem& a, const TabRowItem& b) {
+                switch (_sidebarSortMode)
+                {
+                case SidebarSortMode::Title:
+                    return toLowerSidebar(a.title) < toLowerSidebar(b.title);
+                case SidebarSortMode::Console:
+                {
+                    const auto ca = toLowerSidebar(a.agent);
+                    const auto cb = toLowerSidebar(b.agent);
+                    if (ca != cb) return ca < cb;
+                    return toLowerSidebar(a.title) < toLowerSidebar(b.title);
+                }
+                case SidebarSortMode::Issue:
+                {
+                    const int ia = parseIssueSortNumber(a.issue);
+                    const int ib = parseIssueSortNumber(b.issue);
+                    if (ia != ib) return ia < ib;
+                    return toLowerSidebar(a.title) < toLowerSidebar(b.title);
+                }
+                case SidebarSortMode::Folder:
+                {
+                    const auto fa = toLowerSidebar(a.folder);
+                    const auto fb = toLowerSidebar(b.folder);
+                    if (fa != fb) return fa < fb;
+                    return toLowerSidebar(a.title) < toLowerSidebar(b.title);
+                }
+                default:
+                    return a.originalIndex < b.originalIndex;
+                }
+            });
+        };
+
+        auto lvItems = _verticalTabListView.Items();
+
+        // Build target flat/grouped structure first so we can skip Clear()/Append()
+        // completely when nothing structurally changed (eliminates sidebar flicker).
+        std::map<std::wstring, std::vector<TabRowItem>> grouped;
+        std::vector<std::wstring> finalOrder;
+        bool anyExpanded = false;
+
+        struct DisplaySlot
+        {
+            bool isHeader{ false };
+            std::wstring headerKey;
+            Tab* tabPtr{ nullptr };
+            size_t entryIndex{ 0 };
+        };
+        std::vector<DisplaySlot> desired;
+        desired.reserve(items.size() * 2);
+
+        if (_sidebarGroupMode == SidebarGroupMode::Flat)
+        {
+            sortRows(items);
+            for (const auto& row : items)
+            {
+                desired.push_back({ false, {}, row.tab.get(), row.entryIndex });
+            }
+        }
+        else
+        {
+            std::vector<std::wstring> discoveredOrder;
+            for (auto& row : items)
+            {
+                if (grouped.find(row.groupKey) == grouped.end())
+                {
+                    discoveredOrder.push_back(row.groupKey);
+                }
+                grouped[row.groupKey].push_back(std::move(row));
+            }
+
+            for (const auto& savedKey : _sidebarGroupOrder)
+            {
+                if (grouped.find(savedKey) != grouped.end())
+                {
+                    finalOrder.push_back(savedKey);
+                }
+            }
+            bool deferredUngrouped = false;
+            for (const auto& discKey : discoveredOrder)
+            {
+                if (std::find(finalOrder.begin(), finalOrder.end(), discKey) != finalOrder.end())
+                {
+                    continue;
+                }
+                if ((_sidebarGroupMode == SidebarGroupMode::BySwarm || _sidebarGroupMode == SidebarGroupMode::BySwarmIssue) &&
+                    discKey == L"Ungrouped")
+                {
+                    deferredUngrouped = true;
+                    continue;
+                }
+                finalOrder.push_back(discKey);
+            }
+            if (deferredUngrouped)
+            {
+                finalOrder.push_back(L"Ungrouped");
+            }
+
+            for (const auto& groupKey : finalOrder)
+            {
+                auto& groupRows = grouped[groupKey];
+                sortRows(groupRows);
+                const bool isCollapsed = (_collapsedSidebarGroups.find(groupKey) != _collapsedSidebarGroups.end());
+                if (!isCollapsed)
+                {
+                    anyExpanded = true;
+                }
+                desired.push_back({ true, groupKey, nullptr, 0 });
+                if (!isCollapsed)
+                {
+                    for (const auto& row : groupRows)
+                    {
+                        desired.push_back({ false, {}, row.tab.get(), row.entryIndex });
+                    }
+                }
+            }
+        }
+
+        // Build ref-key signature per tab (open unacked refs + expand state) so changes trigger a rebuild
+        std::vector<std::wstring> currentRefKeys;
+        currentRefKeys.reserve(desired.size());
+        for (const auto& slot : desired)
+        {
+            if (slot.isHeader || !slot.tabPtr)
+            {
+                currentRefKeys.emplace_back();
+                continue;
+            }
+            std::vector<GitHubCliHelper::GhItem> openPrs;
+            std::vector<GitHubCliHelper::GhItem> openIssues;
+            winrt::com_ptr<Tab> tabRef;
+            tabRef.copy_from(slot.tabPtr);
+            _CollectOpenRefsForTab(tabRef, openPrs, openIssues);
+            const bool prExp = (_expandedTabPrRefs.count(slot.tabPtr) > 0);
+            const bool issExp = (_expandedTabIssueRefs.count(slot.tabPtr) > 0);
+            std::wstring key = (prExp ? L"PE1:" : L"PE0:");
+            for (const auto& pr : openPrs)
+            {
+                key += std::to_wstring(pr.number) + L",";
+            }
+            key += (issExp ? L"|IE1:" : L"|IE0:");
+            for (const auto& iss : openIssues)
+            {
+                key += std::to_wstring(iss.number) + L",";
+            }
+            const bool gitExp = (_expandedTabGitChanges.count(slot.tabPtr) > 0);
+            const auto& gitFiles = slot.tabPtr->GetLiveChangedFiles();
+            key += (gitExp ? L"|GE1:" : L"|GE0:") +
+                   std::to_wstring(slot.tabPtr->GetLiveTrackedChanges()) + L":" +
+                   std::to_wstring(slot.tabPtr->GetLiveUntrackedChanges()) + L":" +
+                   std::to_wstring(gitFiles.size());
+            if (gitExp)
+            {
+                for (size_t gi = 0; gi < (std::min)(gitFiles.size(), size_t{ 8 }); ++gi)
+                {
+                    key += L";" + gitFiles[gi].statusCode + L":" + gitFiles[gi].path;
+                }
+            }
+            currentRefKeys.push_back(std::move(key));
+        }
+
+        // Fast path: if structure matches current ListView, refresh rows in-place and avoid Clear()!
+        bool structureSame = (_sidebarGroupMode != SidebarGroupMode::BySwarmIssue) &&
+                             (_verticalDisplayTabs.size() == _verticalDisplayHeaders.size()) &&
+                             (_lastRenderedRefKeys == currentRefKeys) &&
+                             (_lastRenderedGroupMode == _sidebarGroupMode) &&
+                             (_lastRenderedCollapsedGroups == _collapsedSidebarGroups);
+        if (structureSame)
+        {
+            size_t tabOrHdrCursor = 0;
+            for (const auto& slot : desired)
+            {
+                while (tabOrHdrCursor < _verticalDisplayTabs.size() &&
+                       _verticalDisplayHeaders[tabOrHdrCursor].empty() &&
+                       _verticalDisplayTabs[tabOrHdrCursor].get() == nullptr)
+                {
+                    ++tabOrHdrCursor;
+                }
+                if (tabOrHdrCursor >= _verticalDisplayTabs.size())
+                {
+                    structureSame = false;
+                    break;
+                }
+                if (slot.isHeader)
+                {
+                    if (_verticalDisplayHeaders[tabOrHdrCursor] != slot.headerKey || _verticalDisplayTabs[tabOrHdrCursor].get() != nullptr)
+                    {
+                        structureSame = false;
+                        break;
+                    }
+                }
+                else
+                {
+                    const auto cur = _verticalDisplayTabs[tabOrHdrCursor].get();
+                    if (!_verticalDisplayHeaders[tabOrHdrCursor].empty() || !cur || cur.get() != slot.tabPtr)
+                    {
+                        structureSame = false;
+                        break;
+                    }
+                }
+                ++tabOrHdrCursor;
+            }
+            if (structureSame)
+            {
+                while (tabOrHdrCursor < _verticalDisplayTabs.size() &&
+                       _verticalDisplayHeaders[tabOrHdrCursor].empty() &&
+                       _verticalDisplayTabs[tabOrHdrCursor].get() == nullptr)
+                {
+                    ++tabOrHdrCursor;
+                }
+                if (tabOrHdrCursor != _verticalDisplayTabs.size())
+                {
+                    structureSame = false;
+                }
+            }
+        }
+
+        if (structureSame)
+        {
+            const bool indented = (_sidebarGroupMode != SidebarGroupMode::Flat);
+            for (const auto& slot : desired)
+            {
+                if (!slot.isHeader)
+                {
+                    _verticalTabEntries[slot.entryIndex].refresh(indented);
+                }
+            }
+            if (!_isModalOverlayOpen)
+            {
+                _SyncVerticalTabSelection();
+            }
+            return;
+        }
+
+        // Structural change: rebuild ListView items
+        lvItems.Clear();
+        _verticalDisplayTabs.clear();
+        _verticalDisplayHeaders.clear();
+        _lastRenderedGroupMode = _sidebarGroupMode;
+        _lastRenderedCollapsedGroups = _collapsedSidebarGroups;
+        _lastRenderedRefKeys = std::move(currentRefKeys);
+
+        auto appendCapturedRefRows = [this, &lvItems](const winrt::com_ptr<Tab>& tabPtr, bool groupIndented) {
+            if (!tabPtr)
+            {
+                return;
+            }
+            std::vector<GitHubCliHelper::GhItem> openPrs;
+            std::vector<GitHubCliHelper::GhItem> openIssues;
+            _CollectOpenRefsForTab(tabPtr, openPrs, openIssues);
+
+            const bool showPrs = !openPrs.empty() && (_expandedTabPrRefs.count(tabPtr.get()) > 0);
+            const bool showIssues = !openIssues.empty() && (_expandedTabIssueRefs.count(tabPtr.get()) > 0);
+            const int gitTracked = tabPtr->GetLiveTrackedChanges();
+            const int gitUntracked = tabPtr->GetLiveUntrackedChanges();
+            const int gitTotal = gitTracked + gitUntracked;
+            const bool showGitChanges = (gitTotal > 0) && (_expandedTabGitChanges.count(tabPtr.get()) > 0);
+            if (!showPrs && !showIssues && !showGitChanges)
+            {
+                return;
+            }
+
+            auto weakThis = get_weak();
+            auto weakTab = tabPtr->get_weak();
+
+            auto makeRefBtn = [](const wchar_t* glyph, const wchar_t* tip, Windows::UI::Color tint) {
+                auto btn = WUX::Controls::Button();
+                btn.Padding(WUX::ThicknessHelper::FromLengths(3, 1, 3, 1));
+                btn.MinWidth(20);
+                btn.MinHeight(18);
+                btn.Background(WUX::Media::SolidColorBrush{ Windows::UI::ColorHelper::FromArgb(40, tint.R, tint.G, tint.B) });
+                btn.BorderThickness(WUX::ThicknessHelper::FromUniformLength(0));
+                WUX::Controls::FontIcon ic;
+                ic.FontFamily(WUX::Media::FontFamily{ L"Segoe Fluent Icons, Segoe MDL2 Assets" });
+                ic.Glyph(glyph);
+                ic.FontSize(9.5);
+                ic.Foreground(WUX::Media::SolidColorBrush{ tint });
+                btn.Content(ic);
+                WUX::Controls::ToolTipService::SetToolTip(btn, winrt::box_value(tip));
+                return btn;
+            };
+
+            auto appendSection = [&](bool isPrSection, const std::vector<GitHubCliHelper::GhItem>& list) {
+                const auto accent = isPrSection
+                                        ? Windows::UI::ColorHelper::FromArgb(255, 168, 85, 247)
+                                        : Windows::UI::ColorHelper::FromArgb(255, 34, 197, 94);
+                const wchar_t* hdrGlyph = isPrSection ? L"\xE8F1" : L"\xE946";
+                const std::wstring hdrLabel = (isPrSection ? L"Pull Requests (" : L"Issues (") + std::to_wstring(list.size()) + L")";
+
+                std::vector<int> allNums;
+                allNums.reserve(list.size());
+                for (const auto& it : list) allNums.push_back(it.number);
+
+                // Compact sub-header row with Acknowledge-All button
+                auto hGrid = WUX::Controls::Grid();
+                hGrid.Margin(WUX::ThicknessHelper::FromLengths(groupIndented ? 20.0 : 10.0, 1, 2, 1));
+                hGrid.Padding(WUX::ThicknessHelper::FromLengths(4, 2, 2, 2));
+                hGrid.CornerRadius(WUX::CornerRadiusHelper::FromUniformRadius(3));
+                hGrid.Background(WUX::Media::SolidColorBrush{ Windows::UI::ColorHelper::FromArgb(30, accent.R, accent.G, accent.B) });
+
+                WUX::Controls::ColumnDefinition hcIcon, hcTitle, hcAckAll;
+                hcIcon.Width(WUX::GridLengthHelper::Auto());
+                hcTitle.Width(WUX::GridLengthHelper::FromValueAndType(1, WUX::GridUnitType::Star));
+                hcAckAll.Width(WUX::GridLengthHelper::Auto());
+                hGrid.ColumnDefinitions().Append(hcIcon);
+                hGrid.ColumnDefinitions().Append(hcTitle);
+                hGrid.ColumnDefinitions().Append(hcAckAll);
+
+                WUX::Controls::FontIcon hic;
+                hic.FontFamily(WUX::Media::FontFamily{ L"Segoe Fluent Icons, Segoe MDL2 Assets" });
+                hic.Glyph(hdrGlyph);
+                hic.FontSize(10);
+                hic.Foreground(WUX::Media::SolidColorBrush{ accent });
+                hic.Margin(WUX::ThicknessHelper::FromLengths(0, 0, 5, 0));
+                hic.VerticalAlignment(WUX::VerticalAlignment::Center);
+                WUX::Controls::Grid::SetColumn(hic, 0);
+                hGrid.Children().Append(hic);
+
+                auto ht = WUX::Controls::TextBlock();
+                ht.Text(winrt::hstring{ hdrLabel });
+                ht.FontSize(10);
+                ht.FontWeight(Windows::UI::Text::FontWeights::SemiBold());
+                ht.VerticalAlignment(WUX::VerticalAlignment::Center);
+                WUX::Controls::Grid::SetColumn(ht, 1);
+                hGrid.Children().Append(ht);
+
+                auto ackAllBtn = makeRefBtn(L"\xE73E", isPrSection ? L"Acknowledge all PRs (hide from tab)" : L"Acknowledge all issues (hide from tab)", Windows::UI::ColorHelper::FromArgb(255, 148, 163, 184));
+                ackAllBtn.Click([weakThis, weakTab, isPrSection, allNums](auto&&, auto&&) {
+                    if (auto t = weakTab.get())
+                    {
+                        t->AcknowledgeAllGitHubRefs(allNums);
+                        if (auto p = weakThis.get())
+                        {
+                            if (isPrSection) p->_expandedTabPrRefs.erase(t.get());
+                            else p->_expandedTabIssueRefs.erase(t.get());
+                            p->_RebuildVerticalTabSidebar();
+                        }
+                    }
+                });
+                WUX::Controls::Grid::SetColumn(ackAllBtn, 2);
+                hGrid.Children().Append(ackAllBtn);
+
+                lvItems.Append(hGrid);
+                _verticalDisplayTabs.emplace_back();
+                _verticalDisplayHeaders.emplace_back();
+
+                // Each open unacknowledged ref row
+                for (const auto& item : list)
+                {
+                    const std::wstring url = item.url;
+                    const std::wstring numLabel = (item.isPr ? L"PR #" : L"Issue #") + std::to_wstring(item.number);
+
+                    std::wstring repoSlug = L"WillEastbury/SmoofOS";
+                    if (const auto ghPos = url.find(L"github.com/"); ghPos != std::wstring::npos)
+                    {
+                        const auto rest = url.substr(ghPos + 11);
+                        const auto s1 = rest.find(L'/');
+                        const auto s2 = (s1 != std::wstring::npos) ? rest.find(L'/', s1 + 1) : std::wstring::npos;
+                        if (s2 != std::wstring::npos)
+                        {
+                            repoSlug = rest.substr(0, s2);
+                        }
+                    }
+
+                    auto rGrid = WUX::Controls::Grid();
+                    rGrid.Margin(WUX::ThicknessHelper::FromLengths(groupIndented ? 26.0 : 16.0, 0, 2, 1));
+                    rGrid.Padding(WUX::ThicknessHelper::FromLengths(4, 2, 2, 2));
+                    rGrid.CornerRadius(WUX::CornerRadiusHelper::FromUniformRadius(3));
+                    rGrid.Background(WUX::Media::SolidColorBrush{ Windows::UI::ColorHelper::FromArgb(14, 255, 255, 255) });
+
+                    WUX::Controls::ColumnDefinition cPill, cTitle, cBtns;
+                    cPill.Width(WUX::GridLengthHelper::Auto());
+                    cTitle.Width(WUX::GridLengthHelper::FromValueAndType(1, WUX::GridUnitType::Star));
+                    cBtns.Width(WUX::GridLengthHelper::Auto());
+                    rGrid.ColumnDefinitions().Append(cPill);
+                    rGrid.ColumnDefinitions().Append(cTitle);
+                    rGrid.ColumnDefinitions().Append(cBtns);
+
+                    auto pill = WUX::Controls::Border();
+                    pill.CornerRadius(WUX::CornerRadiusHelper::FromUniformRadius(3));
+                    pill.Padding(WUX::ThicknessHelper::FromLengths(4, 0, 4, 1));
+                    pill.Margin(WUX::ThicknessHelper::FromLengths(0, 0, 4, 0));
+                    pill.Background(WUX::Media::SolidColorBrush{ Windows::UI::ColorHelper::FromArgb(52, accent.R, accent.G, accent.B) });
+                    pill.VerticalAlignment(WUX::VerticalAlignment::Center);
+                    auto pt = WUX::Controls::TextBlock();
+                    pt.Text(winrt::hstring{ L"#" + std::to_wstring(item.number) });
+                    pt.FontSize(9.5);
+                    pt.FontWeight(Windows::UI::Text::FontWeights::SemiBold());
+                    pill.Child(pt);
+                    WUX::Controls::Grid::SetColumn(pill, 0);
+                    rGrid.Children().Append(pill);
+
+                    auto tBlock = WUX::Controls::TextBlock();
+                    tBlock.Text(winrt::hstring{ item.title });
+                    tBlock.FontSize(10);
+                    tBlock.Opacity(0.88);
+                    tBlock.TextTrimming(WUX::TextTrimming::CharacterEllipsis);
+                    tBlock.MaxLines(1);
+                    tBlock.VerticalAlignment(WUX::VerticalAlignment::Center);
+                    tBlock.Tapped([weakThis, item, repoSlug](auto&&, auto&&) {
+                        if (auto p = weakThis.get())
+                        {
+                            p->_ghSelectedRepo = repoSlug;
+                            p->_ShowGitHubItemDetailOverlay(item);
+                        }
+                    });
+                    WUX::Controls::Grid::SetColumn(tBlock, 1);
+                    rGrid.Children().Append(tBlock);
+
+                    auto btns = WUX::Controls::StackPanel();
+                    btns.Orientation(WUX::Controls::Orientation::Horizontal);
+                    btns.Spacing(1);
+
+                    auto ackBtn = makeRefBtn(L"\xE73E", L"Acknowledge (hide from this tab)", Windows::UI::ColorHelper::FromArgb(255, 74, 222, 128));
+                    ackBtn.Click([weakThis, weakTab, num = item.number](auto&&, auto&&) {
+                        if (auto t = weakTab.get())
+                        {
+                            t->AcknowledgeGitHubRef(num);
+                        }
+                        if (auto p = weakThis.get())
+                        {
+                            p->_RebuildVerticalTabSidebar();
+                        }
+                    });
+                    btns.Children().Append(ackBtn);
+
+                    auto extBtn = makeRefBtn(L"\xE8A7", L"Open in Default Browser", Windows::UI::ColorHelper::FromArgb(255, 148, 163, 184));
+                    extBtn.Click([weakThis, url](auto&&, auto&&) {
+                        if (auto p = weakThis.get()) p->_OpenExternalBrowser(url);
+                    });
+                    btns.Children().Append(extBtn);
+
+                    auto webBtn = makeRefBtn(L"\xE774", L"Open in Web Tab", Windows::UI::ColorHelper::FromArgb(255, 56, 189, 248));
+                    webBtn.Click([weakThis, url, numLabel](auto&&, auto&&) {
+                        if (auto p = weakThis.get()) p->_CreateWebViewTab(winrt::hstring{ url }, winrt::hstring{ numLabel });
+                    });
+                    btns.Children().Append(webBtn);
+
+                    auto chatBtn = makeRefBtn(L"\xE8BD", item.isPr ? L"Chat about this PR" : L"Chat about this issue", Windows::UI::ColorHelper::FromArgb(255, 16, 163, 127));
+                    chatBtn.Click([weakThis, item, repoSlug](auto&&, auto&&) {
+                        if (auto p = weakThis.get())
+                        {
+                            p->_ghSelectedRepo = repoSlug;
+                            p->_ChatAboutGitHubItem(item);
+                        }
+                    });
+                    btns.Children().Append(chatBtn);
+
+                    WUX::Controls::Grid::SetColumn(btns, 2);
+                    rGrid.Children().Append(btns);
+
+                    WUX::Controls::ToolTipService::SetToolTip(rGrid, winrt::box_value(winrt::hstring{ numLabel + L": " + item.title + L"\n" + url }));
+
+                    auto rMenu = WUX::Controls::MenuFlyout();
+                    auto addRm = [&rMenu](const wchar_t* text, const wchar_t* glyph, std::function<void()> fn) {
+                        auto mi = WUX::Controls::MenuFlyoutItem();
+                        mi.Text(text);
+                        WUX::Controls::FontIcon ic;
+                        ic.FontFamily(WUX::Media::FontFamily{ L"Segoe Fluent Icons, Segoe MDL2 Assets" });
+                        ic.Glyph(glyph);
+                        mi.Icon(ic);
+                        mi.Click([fn = std::move(fn)](auto&&, auto&&) { fn(); });
+                        rMenu.Items().Append(mi);
+                    };
+                    addRm(L"Acknowledge / Dismiss", L"\xE73E", [weakThis, weakTab, num = item.number]() {
+                        if (auto t = weakTab.get()) t->AcknowledgeGitHubRef(num);
+                        if (auto p = weakThis.get()) p->_RebuildVerticalTabSidebar();
+                    });
+                    addRm(L"Inspect Details & Comments", L"\xE8A5", [weakThis, item, repoSlug]() {
+                        if (auto p = weakThis.get()) { p->_ghSelectedRepo = repoSlug; p->_ShowGitHubItemDetailOverlay(item); }
+                    });
+                    addRm(L"Open in Default Browser", L"\xE8A7", [weakThis, url]() {
+                        if (auto p = weakThis.get()) p->_OpenExternalBrowser(url);
+                    });
+                    addRm(L"Open in Web Tab", L"\xE774", [weakThis, url, numLabel]() {
+                        if (auto p = weakThis.get()) p->_CreateWebViewTab(winrt::hstring{ url }, winrt::hstring{ numLabel });
+                    });
+                    addRm(item.isPr ? L"Chat about this PR" : L"Chat about this issue", L"\xE8BD", [weakThis, item, repoSlug]() {
+                        if (auto p = weakThis.get()) { p->_ghSelectedRepo = repoSlug; p->_ChatAboutGitHubItem(item); }
+                    });
+                    addRm(item.isPr ? L"Spin Up Agent for PR..." : L"Spin Up Agent for Issue...", L"\xE99A", [weakThis, item, repoSlug]() {
+                        if (auto p = weakThis.get()) { p->_ghSelectedRepo = repoSlug; p->_SpinUpAgentForGitHubItem(item); }
+                    });
+                    rGrid.ContextFlyout(rMenu);
+
+                    lvItems.Append(rGrid);
+                    _verticalDisplayTabs.emplace_back();
+                    _verticalDisplayHeaders.emplace_back();
+                }
+            };
+
+            if (showPrs) appendSection(true, openPrs);
+            if (showIssues) appendSection(false, openIssues);
+            if (showGitChanges)
+            {
+                const auto accent = (gitTotal >= 15)
+                                        ? Windows::UI::ColorHelper::FromArgb(255, 239, 68, 68)
+                                        : Windows::UI::ColorHelper::FromArgb(255, 245, 158, 11);
+                const std::wstring hdrLabel = L"Changes (" + std::to_wstring(gitTracked) + L" tracked · " +
+                                              std::to_wstring(gitUntracked) + L" untracked)";
+
+                auto hGrid = WUX::Controls::Grid();
+                hGrid.Margin(WUX::ThicknessHelper::FromLengths(groupIndented ? 20.0 : 10.0, 1, 2, 1));
+                hGrid.Padding(WUX::ThicknessHelper::FromLengths(4, 2, 2, 2));
+                hGrid.CornerRadius(WUX::CornerRadiusHelper::FromUniformRadius(3));
+                hGrid.Background(WUX::Media::SolidColorBrush{ Windows::UI::ColorHelper::FromArgb(30, accent.R, accent.G, accent.B) });
+
+                WUX::Controls::ColumnDefinition hcIcon, hcTitle, hcClose;
+                hcIcon.Width(WUX::GridLengthHelper::Auto());
+                hcTitle.Width(WUX::GridLengthHelper::FromValueAndType(1, WUX::GridUnitType::Star));
+                hcClose.Width(WUX::GridLengthHelper::Auto());
+                hGrid.ColumnDefinitions().Append(hcIcon);
+                hGrid.ColumnDefinitions().Append(hcTitle);
+                hGrid.ColumnDefinitions().Append(hcClose);
+
+                WUX::Controls::FontIcon hic;
+                hic.FontFamily(WUX::Media::FontFamily{ L"Segoe Fluent Icons, Segoe MDL2 Assets" });
+                hic.Glyph(L"\xE70F");
+                hic.FontSize(10);
+                hic.Foreground(WUX::Media::SolidColorBrush{ accent });
+                hic.Margin(WUX::ThicknessHelper::FromLengths(0, 0, 5, 0));
+                hic.VerticalAlignment(WUX::VerticalAlignment::Center);
+                WUX::Controls::Grid::SetColumn(hic, 0);
+                hGrid.Children().Append(hic);
+
+                auto ht = WUX::Controls::TextBlock();
+                ht.Text(winrt::hstring{ hdrLabel });
+                ht.FontSize(10);
+                ht.FontWeight(Windows::UI::Text::FontWeights::SemiBold());
+                ht.VerticalAlignment(WUX::VerticalAlignment::Center);
+                WUX::Controls::Grid::SetColumn(ht, 1);
+                hGrid.Children().Append(ht);
+
+                auto hideBtn = makeRefBtn(L"\xE711", L"Collapse changed files", Windows::UI::ColorHelper::FromArgb(255, 148, 163, 184));
+                hideBtn.Click([weakThis, weakTab](auto&&, auto&&) {
+                    if (auto t = weakTab.get())
+                    {
+                        if (auto p = weakThis.get())
+                        {
+                            p->_expandedTabGitChanges.erase(t.get());
+                            p->_RebuildVerticalTabSidebar();
+                        }
+                    }
+                });
+                WUX::Controls::Grid::SetColumn(hideBtn, 2);
+                hGrid.Children().Append(hideBtn);
+
+                lvItems.Append(hGrid);
+                _verticalDisplayTabs.emplace_back();
+                _verticalDisplayHeaders.emplace_back();
+
+                const std::wstring baseFolder{ tabPtr->GetEffectiveWorkingFolder() };
+                const auto& files = tabPtr->GetLiveChangedFiles();
+                auto appendFileRow = [&](const Tab::TabGitFileChange& f) {
+                    Windows::UI::Color sc = Windows::UI::ColorHelper::FromArgb(255, 245, 158, 11); // M
+                    if (f.untracked) sc = Windows::UI::ColorHelper::FromArgb(255, 168, 85, 247);
+                    else if (f.statusCode.find(L'D') != std::wstring::npos) sc = Windows::UI::ColorHelper::FromArgb(255, 239, 68, 68);
+                    else if (f.statusCode.find(L'A') != std::wstring::npos) sc = Windows::UI::ColorHelper::FromArgb(255, 34, 197, 94);
+                    else if (f.statusCode.find(L'R') != std::wstring::npos) sc = Windows::UI::ColorHelper::FromArgb(255, 56, 189, 248);
+
+                    auto rGrid = WUX::Controls::Grid();
+                    rGrid.Margin(WUX::ThicknessHelper::FromLengths(groupIndented ? 26.0 : 16.0, 0, 2, 1));
+                    rGrid.Padding(WUX::ThicknessHelper::FromLengths(4, 2, 4, 2));
+                    rGrid.CornerRadius(WUX::CornerRadiusHelper::FromUniformRadius(3));
+                    rGrid.Background(WUX::Media::SolidColorBrush{ Windows::UI::ColorHelper::FromArgb(14, 255, 255, 255) });
+
+                    WUX::Controls::ColumnDefinition cCode, cPath;
+                    cCode.Width(WUX::GridLengthHelper::Auto());
+                    cPath.Width(WUX::GridLengthHelper::FromValueAndType(1, WUX::GridUnitType::Star));
+                    rGrid.ColumnDefinitions().Append(cCode);
+                    rGrid.ColumnDefinitions().Append(cPath);
+
+                    auto stBadge = WUX::Controls::Border();
+                    stBadge.CornerRadius(WUX::CornerRadiusHelper::FromUniformRadius(2));
+                    stBadge.Padding(WUX::ThicknessHelper::FromLengths(3, 0, 3, 0));
+                    stBadge.Margin(WUX::ThicknessHelper::FromLengths(0, 0, 5, 0));
+                    stBadge.MinWidth(20);
+                    stBadge.Background(WUX::Media::SolidColorBrush{ Windows::UI::ColorHelper::FromArgb(50, sc.R, sc.G, sc.B) });
+                    auto stTxt = WUX::Controls::TextBlock();
+                    stTxt.Text(winrt::hstring{ f.statusCode });
+                    stTxt.FontFamily(WUX::Media::FontFamily{ L"Cascadia Mono, Consolas" });
+                    stTxt.FontSize(9);
+                    stTxt.FontWeight(Windows::UI::Text::FontWeights::SemiBold());
+                    stTxt.Foreground(WUX::Media::SolidColorBrush{ sc });
+                    stTxt.HorizontalAlignment(WUX::HorizontalAlignment::Center);
+                    stBadge.Child(stTxt);
+                    WUX::Controls::Grid::SetColumn(stBadge, 0);
+                    rGrid.Children().Append(stBadge);
+
+                    auto pTxt = WUX::Controls::TextBlock();
+                    pTxt.Text(winrt::hstring{ f.path });
+                    pTxt.FontFamily(WUX::Media::FontFamily{ L"Cascadia Mono, Consolas" });
+                    pTxt.FontSize(10);
+                    pTxt.TextTrimming(WUX::TextTrimming::CharacterEllipsis);
+                    pTxt.MaxLines(1);
+                    pTxt.VerticalAlignment(WUX::VerticalAlignment::Center);
+                    WUX::Controls::Grid::SetColumn(pTxt, 1);
+                    rGrid.Children().Append(pTxt);
+
+                    std::wstring fullPath;
+                    try
+                    {
+                        fullPath = (std::filesystem::path(baseFolder) / f.path).lexically_normal().wstring();
+                    }
+                    catch (...)
+                    {
+                        fullPath = baseFolder + L"\\" + f.path;
+                    }
+                    WUX::Controls::ToolTipService::SetToolTip(rGrid, winrt::box_value(winrt::hstring{ f.statusCode + L"  " + fullPath }));
+
+                    auto rMenu = WUX::Controls::MenuFlyout();
+                    auto addFm = [&rMenu](const wchar_t* text, const wchar_t* glyph, std::function<void()> fn) {
+                        auto mi = WUX::Controls::MenuFlyoutItem();
+                        mi.Text(text);
+                        WUX::Controls::FontIcon ic;
+                        ic.FontFamily(WUX::Media::FontFamily{ L"Segoe Fluent Icons, Segoe MDL2 Assets" });
+                        ic.Glyph(glyph);
+                        mi.Icon(ic);
+                        mi.Click([fn = std::move(fn)](auto&&, auto&&) { fn(); });
+                        rMenu.Items().Append(mi);
+                    };
+                    addFm(L"Open File", L"\xE8E5", [fullPath]() {
+                        ShellExecuteW(nullptr, L"open", fullPath.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+                    });
+                    addFm(L"Reveal in Explorer", L"\xE8B7", [fullPath]() {
+                        const std::wstring args = L"/select,\"" + fullPath + L"\"";
+                        ShellExecuteW(nullptr, L"open", L"explorer.exe", args.c_str(), nullptr, SW_SHOWNORMAL);
+                    });
+                    addFm(L"Copy Relative Path", L"\xE8C8", [relPath = f.path]() {
+                        try
+                        {
+                            Windows::ApplicationModel::DataTransfer::DataPackage dp;
+                            dp.SetText(winrt::hstring{ relPath });
+                            Windows::ApplicationModel::DataTransfer::Clipboard::SetContent(dp);
+                        }
+                        catch (...) {}
+                    });
+                    rGrid.ContextFlyout(rMenu);
+
+                    lvItems.Append(rGrid);
+                    _verticalDisplayTabs.emplace_back();
+                    _verticalDisplayHeaders.emplace_back();
+                };
+
+                for (const auto& f : files)
+                {
+                    if (!f.untracked) appendFileRow(f);
+                }
+                for (const auto& f : files)
+                {
+                    if (f.untracked) appendFileRow(f);
+                }
+                if (gitTotal > static_cast<int>(files.size()))
+                {
+                    auto moreTxt = WUX::Controls::TextBlock();
+                    moreTxt.Text(winrt::hstring{ L"... and " + std::to_wstring(gitTotal - static_cast<int>(files.size())) + L" more changed file(s)" });
+                    moreTxt.FontSize(9.5);
+                    moreTxt.Opacity(0.55);
+                    moreTxt.Margin(WUX::ThicknessHelper::FromLengths(groupIndented ? 30.0 : 20.0, 1, 2, 2));
+                    lvItems.Append(moreTxt);
+                    _verticalDisplayTabs.emplace_back();
+                    _verticalDisplayHeaders.emplace_back();
+                }
+            }
+        };
+
+        if (_sidebarGroupMode == SidebarGroupMode::Flat)
+        {
+            for (const auto& slot : desired)
+            {
+                auto& entry = _verticalTabEntries[slot.entryIndex];
+                entry.refresh(false);
+                lvItems.Append(entry.rootGrid);
+                _verticalDisplayTabs.push_back(entry.tab);
+                _verticalDisplayHeaders.emplace_back();
+                appendCapturedRefRows(entry.tab.get(), false);
+            }
+        }
+        else
+        {
+            auto weakThis = get_weak();
+
+            for (const auto& groupKey : finalOrder)
+            {
+                auto& groupRows = grouped[groupKey];
+                const bool isCollapsed = (_collapsedSidebarGroups.find(groupKey) != _collapsedSidebarGroups.end());
+
+                // Determine group header accent color + glyph
+                Windows::UI::Color accent = Windows::UI::ColorHelper::FromArgb(255, 148, 163, 184);
+                const wchar_t* glyph = L"\xE8B7";
+                if (_sidebarGroupMode == SidebarGroupMode::ByConsole)
+                {
+                    const auto visual = getConsoleVisual(groupKey);
+                    accent = visual.accent;
+                    glyph = visual.glyph;
+                }
+                else if (_sidebarGroupMode == SidebarGroupMode::BySwarm || _sidebarGroupMode == SidebarGroupMode::BySwarmIssue)
+                {
+                    accent = (groupKey == L"Ungrouped")
+                                 ? Windows::UI::ColorHelper::FromArgb(255, 120, 130, 145)
+                                 : Windows::UI::ColorHelper::FromArgb(255, 168, 85, 247);
+                    glyph = L"\xE902";
+                }
+                else if (_sidebarGroupMode == SidebarGroupMode::ByFolder)
+                {
+                    accent = Windows::UI::ColorHelper::FromArgb(255, 250, 204, 21);
+                    glyph = L"\xE8B7";
+                }
+
+                // Accordion/Tree header Grid: [Chevron | AccentBar | Icon | Title (*) | CountBadge]
+                auto hdr = WUX::Controls::Grid();
+                hdr.Padding(WUX::ThicknessHelper::FromLengths(4, 3, 4, 3));
+                hdr.CornerRadius(WUX::CornerRadiusHelper::FromUniformRadius(4));
+                hdr.Background(WUX::Media::SolidColorBrush{ Windows::UI::ColorHelper::FromArgb(22, 255, 255, 255) });
+
+                WUX::Controls::ColumnDefinition cChev, cBar, cIcon, cTitle, cCount;
+                cChev.Width(WUX::GridLengthHelper::Auto());
+                cBar.Width(WUX::GridLengthHelper::Auto());
+                cIcon.Width(WUX::GridLengthHelper::Auto());
+                cTitle.Width(WUX::GridLengthHelper::FromValueAndType(1, WUX::GridUnitType::Star));
+                cCount.Width(WUX::GridLengthHelper::Auto());
+                hdr.ColumnDefinitions().Append(cChev);
+                hdr.ColumnDefinitions().Append(cBar);
+                hdr.ColumnDefinitions().Append(cIcon);
+                hdr.ColumnDefinitions().Append(cTitle);
+                hdr.ColumnDefinitions().Append(cCount);
+
+                WUX::Controls::FontIcon chevIcon;
+                chevIcon.FontFamily(WUX::Media::FontFamily{ L"Segoe Fluent Icons, Segoe MDL2 Assets" });
+                chevIcon.Glyph(isCollapsed ? L"\xE76C" : L"\xE70D");
+                chevIcon.FontSize(9.5);
+                chevIcon.Margin(WUX::ThicknessHelper::FromLengths(0, 0, 5, 0));
+                chevIcon.VerticalAlignment(WUX::VerticalAlignment::Center);
+                chevIcon.Opacity(0.8);
+                WUX::Controls::Grid::SetColumn(chevIcon, 0);
+                hdr.Children().Append(chevIcon);
+
+                auto bar = WUX::Controls::Border();
+                bar.Width(3);
+                bar.Height(14);
+                bar.CornerRadius(WUX::CornerRadiusHelper::FromUniformRadius(1.5));
+                bar.Margin(WUX::ThicknessHelper::FromLengths(0, 0, 5, 0));
+                bar.Background(WUX::Media::SolidColorBrush{ accent });
+                bar.VerticalAlignment(WUX::VerticalAlignment::Center);
+                WUX::Controls::Grid::SetColumn(bar, 1);
+                hdr.Children().Append(bar);
+
+                WUX::Controls::FontIcon grpIcon;
+                grpIcon.FontFamily(WUX::Media::FontFamily{ L"Segoe Fluent Icons, Segoe MDL2 Assets" });
+                grpIcon.Glyph(glyph);
+                grpIcon.FontSize(11);
+                grpIcon.Foreground(WUX::Media::SolidColorBrush{ accent });
+                grpIcon.Margin(WUX::ThicknessHelper::FromLengths(0, 0, 5, 0));
+                grpIcon.VerticalAlignment(WUX::VerticalAlignment::Center);
+                WUX::Controls::Grid::SetColumn(grpIcon, 2);
+                hdr.Children().Append(grpIcon);
+
+                auto grpTitle = WUX::Controls::TextBlock();
+                grpTitle.Text(winrt::hstring{ groupKey });
+                grpTitle.FontSize(11.5);
+                grpTitle.FontWeight(Windows::UI::Text::FontWeights::SemiBold());
+                grpTitle.TextTrimming(WUX::TextTrimming::CharacterEllipsis);
+                grpTitle.MaxLines(1);
+                grpTitle.VerticalAlignment(WUX::VerticalAlignment::Center);
+                WUX::Controls::Grid::SetColumn(grpTitle, 3);
+                hdr.Children().Append(grpTitle);
+
+                auto countBadge = WUX::Controls::Border();
+                countBadge.CornerRadius(WUX::CornerRadiusHelper::FromUniformRadius(8));
+                countBadge.Padding(WUX::ThicknessHelper::FromLengths(6, 0, 6, 1));
+                countBadge.Margin(WUX::ThicknessHelper::FromLengths(4, 0, 0, 0));
+                auto countBg = accent;
+                countBg.A = 50;
+                countBadge.Background(WUX::Media::SolidColorBrush{ countBg });
+                countBadge.VerticalAlignment(WUX::VerticalAlignment::Center);
+                auto countText = WUX::Controls::TextBlock();
+                countText.Text(winrt::to_hstring(groupRows.size()));
+                countText.FontSize(10);
+                countText.FontWeight(Windows::UI::Text::FontWeights::SemiBold());
+                countBadge.Child(countText);
+                WUX::Controls::Grid::SetColumn(countBadge, 4);
+                hdr.Children().Append(countBadge);
+
+                // Context menu on group header to order swarm/groups & expand/collapse
+                auto hdrMenu = WUX::Controls::MenuFlyout();
+
+                if ((_sidebarGroupMode == SidebarGroupMode::BySwarm || _sidebarGroupMode == SidebarGroupMode::BySwarmIssue) &&
+                    groupKey == L"Ungrouped")
+                {
+                    auto assignItem = WUX::Controls::MenuFlyoutItem();
+                    assignItem.Text(L"Assign Swarm ID to All Ungrouped...");
+                    WUX::Controls::FontIcon assignIcon;
+                    assignIcon.FontFamily(WUX::Media::FontFamily{ L"Segoe Fluent Icons, Segoe MDL2 Assets" });
+                    assignIcon.Glyph(L"\xE902");
+                    assignItem.Icon(assignIcon);
+                    assignItem.Click([weakThis](auto&&, auto&&) {
+                        if (auto p = weakThis.get()) p->_ShowAssignUngroupedSwarmOverlay();
+                    });
+                    hdrMenu.Items().Append(assignItem);
+
+                    std::vector<std::wstring> existingSwarms;
+                    for (const auto& k : finalOrder)
+                    {
+                        if (k != L"Ungrouped" && !k.empty())
+                        {
+                            existingSwarms.push_back(k);
+                        }
+                    }
+                    if (!existingSwarms.empty())
+                    {
+                        auto sub = WUX::Controls::MenuFlyoutSubItem();
+                        sub.Text(L"Assign All Ungrouped To");
+                        WUX::Controls::FontIcon subIcon;
+                        subIcon.FontFamily(WUX::Media::FontFamily{ L"Segoe Fluent Icons, Segoe MDL2 Assets" });
+                        subIcon.Glyph(L"\xE72A");
+                        sub.Icon(subIcon);
+                        for (const auto& sw : existingSwarms)
+                        {
+                            auto mi = WUX::Controls::MenuFlyoutItem();
+                            mi.Text(winrt::hstring{ sw });
+                            mi.Click([weakThis, sw](auto&&, auto&&) {
+                                if (auto p = weakThis.get()) p->_AssignSwarmIdToAllUngrouped(sw);
+                            });
+                            sub.Items().Append(mi);
+                        }
+                        hdrMenu.Items().Append(sub);
+                    }
+
+                    hdrMenu.Items().Append(WUX::Controls::MenuFlyoutSeparator());
+                }
+
+                auto upGrp = WUX::Controls::MenuFlyoutItem();
+                upGrp.Text(L"Move Group Up");
+                upGrp.Click([weakThis, groupKey](auto&&, auto&&) {
+                    if (auto p = weakThis.get()) p->_MoveSidebarGroup(groupKey, -1);
+                });
+                hdrMenu.Items().Append(upGrp);
+
+                auto dnGrp = WUX::Controls::MenuFlyoutItem();
+                dnGrp.Text(L"Move Group Down");
+                dnGrp.Click([weakThis, groupKey](auto&&, auto&&) {
+                    if (auto p = weakThis.get()) p->_MoveSidebarGroup(groupKey, +1);
+                });
+                hdrMenu.Items().Append(dnGrp);
+
+                hdrMenu.Items().Append(WUX::Controls::MenuFlyoutSeparator());
+
+                auto toggleGrp = WUX::Controls::MenuFlyoutItem();
+                toggleGrp.Text(isCollapsed ? L"Expand Group" : L"Collapse Group");
+                toggleGrp.Click([weakThis, groupKey, isCollapsed](auto&&, auto&&) {
+                    if (auto p = weakThis.get())
+                    {
+                        if (isCollapsed) p->_collapsedSidebarGroups.erase(groupKey);
+                        else p->_collapsedSidebarGroups.insert(groupKey);
+                        p->_RebuildVerticalTabSidebar();
+                    }
+                });
+                hdrMenu.Items().Append(toggleGrp);
+
+                auto expandAll = WUX::Controls::MenuFlyoutItem();
+                expandAll.Text(L"Expand All Groups");
+                expandAll.Click([weakThis](auto&&, auto&&) {
+                    if (auto p = weakThis.get())
+                    {
+                        p->_collapsedSidebarGroups.clear();
+                        p->_RebuildVerticalTabSidebar();
+                    }
+                });
+                hdrMenu.Items().Append(expandAll);
+
+                auto collapseAll = WUX::Controls::MenuFlyoutItem();
+                collapseAll.Text(L"Collapse All Groups");
+                collapseAll.Click([weakThis](auto&&, auto&&) {
+                    if (auto p = weakThis.get())
+                    {
+                        for (const auto& k : p->_sidebarGroupOrder)
+                        {
+                            p->_collapsedSidebarGroups.insert(k);
+                        }
+                        for (const auto& h : p->_verticalDisplayHeaders)
+                        {
+                            if (!h.empty()) p->_collapsedSidebarGroups.insert(h);
+                        }
+                        p->_RebuildVerticalTabSidebar();
+                    }
+                });
+                hdrMenu.Items().Append(collapseAll);
+
+                hdr.ContextFlyout(hdrMenu);
+
+                lvItems.Append(hdr);
+                _verticalDisplayTabs.emplace_back();
+                _verticalDisplayHeaders.push_back(groupKey);
+
+                if (!isCollapsed)
+                {
+                    if (_sidebarGroupMode == SidebarGroupMode::BySwarmIssue)
+                    {
+                        const std::wstring defaultRepo = _ghSelectedRepo.empty() ? L"WillEastbury/SmoofOS" : _ghSelectedRepo;
+                        const auto cacheKey = toLowerSidebar(defaultRepo);
+                        const auto cacheIt = _ghOpenCache.find(cacheKey);
+                        const RepoOpenGitHubCache* repoCache = (cacheIt != _ghOpenCache.end()) ? &cacheIt->second : nullptr;
+
+                        auto makeMiniActionBtn = [](const wchar_t* glyph, const wchar_t* text, const wchar_t* tip, Windows::UI::Color tint) {
+                            auto b = WUX::Controls::Button();
+                            b.Padding(WUX::ThicknessHelper::FromLengths(6, 2, 6, 2));
+                            b.MinHeight(22);
+                            b.Background(WUX::Media::SolidColorBrush{ Windows::UI::ColorHelper::FromArgb(40, tint.R, tint.G, tint.B) });
+                            b.BorderThickness(WUX::ThicknessHelper::FromUniformLength(0));
+                            auto sp = WUX::Controls::StackPanel();
+                            sp.Orientation(WUX::Controls::Orientation::Horizontal);
+                            sp.Spacing(3);
+                            WUX::Controls::FontIcon ic;
+                            ic.FontFamily(WUX::Media::FontFamily{ L"Segoe Fluent Icons, Segoe MDL2 Assets" });
+                            ic.Glyph(glyph);
+                            ic.FontSize(9.5);
+                            ic.Foreground(WUX::Media::SolidColorBrush{ tint });
+                            sp.Children().Append(ic);
+                            auto tb = WUX::Controls::TextBlock();
+                            tb.Text(text);
+                            tb.FontSize(9.5);
+                            tb.FontWeight(Windows::UI::Text::FontWeights::SemiBold());
+                            sp.Children().Append(tb);
+                            b.Content(sp);
+                            WUX::Controls::ToolTipService::SetToolTip(b, winrt::box_value(tip));
+                            return b;
+                        };
+
+                        struct IssueBucket
+                        {
+                            GitHubCliHelper::GhItem item;
+                            std::vector<size_t> rowIndices;
+                        };
+                        std::map<std::pair<bool, int>, IssueBucket> buckets;
+                        std::vector<size_t> noIssueRows;
+
+                        for (size_t ri = 0; ri < groupRows.size(); ++ri)
+                        {
+                            const auto& row = groupRows[ri];
+                            bool hasAnyRef = false;
+                            const std::wstring wIss{ row.tab->GetWorkingIssue() };
+                            if (!wIss.empty())
+                            {
+                                const auto hashPos = wIss.find(L'#');
+                                if (hashPos != std::wstring::npos)
+                                {
+                                    const int num = _wtoi(wIss.c_str() + hashPos + 1);
+                                    if (num > 0)
+                                    {
+                                        const bool isPr = (toLowerSidebar(wIss).find(L"pr") != std::wstring::npos);
+                                        auto& b = buckets[{ isPr, num }];
+                                        if (b.item.number == 0)
+                                        {
+                                            if (repoCache)
+                                            {
+                                                const auto& map = isPr ? repoCache->openPrs : repoCache->openIssues;
+                                                if (auto it = map.find(num); it != map.end()) b.item = it->second;
+                                            }
+                                            if (b.item.number == 0)
+                                            {
+                                                b.item.isPr = isPr;
+                                                b.item.number = num;
+                                                b.item.title = (isPr ? L"PR #" : L"Issue #") + std::to_wstring(num);
+                                                b.item.state = L"OPEN";
+                                                b.item.url = L"https://github.com/" + defaultRepo + (isPr ? L"/pull/" : L"/issues/") + std::to_wstring(num);
+                                            }
+                                        }
+                                        if (std::find(b.rowIndices.begin(), b.rowIndices.end(), ri) == b.rowIndices.end())
+                                        {
+                                            b.rowIndices.push_back(ri);
+                                        }
+                                        hasAnyRef = true;
+                                    }
+                                }
+                            }
+
+                            std::vector<GitHubCliHelper::GhItem> openPrs;
+                            std::vector<GitHubCliHelper::GhItem> openIssues;
+                            _CollectOpenRefsForTab(row.tab, openPrs, openIssues);
+                            for (const auto& pr : openPrs)
+                            {
+                                auto& b = buckets[{ true, pr.number }];
+                                if (b.item.number == 0) b.item = pr;
+                                if (std::find(b.rowIndices.begin(), b.rowIndices.end(), ri) == b.rowIndices.end())
+                                    b.rowIndices.push_back(ri);
+                                hasAnyRef = true;
+                            }
+                            for (const auto& iss : openIssues)
+                            {
+                                auto& b = buckets[{ false, iss.number }];
+                                if (b.item.number == 0) b.item = iss;
+                                if (std::find(b.rowIndices.begin(), b.rowIndices.end(), ri) == b.rowIndices.end())
+                                    b.rowIndices.push_back(ri);
+                                hasAnyRef = true;
+                            }
+                            if (!hasAnyRef)
+                            {
+                                noIssueRows.push_back(ri);
+                            }
+                        }
+
+                        // Sort issues before PRs, newest number first
+                        std::vector<IssueBucket*> sortedBuckets;
+                        sortedBuckets.reserve(buckets.size());
+                        for (auto& kv : buckets) sortedBuckets.push_back(&kv.second);
+                        std::sort(sortedBuckets.begin(), sortedBuckets.end(), [](const IssueBucket* a, const IssueBucket* b) {
+                            if (a->item.isPr != b->item.isPr) return !a->item.isPr;
+                            return a->item.number > b->item.number;
+                        });
+
+                        std::unordered_set<Tab*> placedTabs;
+                        for (const auto* bp : sortedBuckets)
+                        {
+                            const auto itemCopy = bp->item;
+                            const auto issAccent = itemCopy.isPr
+                                                       ? Windows::UI::ColorHelper::FromArgb(255, 168, 85, 247)
+                                                       : Windows::UI::ColorHelper::FromArgb(255, 34, 197, 94);
+                            const std::wstring issCollapseKey = groupKey + L"|" + (itemCopy.isPr ? L"P" : L"I") + std::to_wstring(itemCopy.number);
+                            const bool issCollapsed = (_collapsedSwarmIssues.find(issCollapseKey) != _collapsedSwarmIssues.end());
+
+                            auto iHdr = WUX::Controls::Grid();
+                            iHdr.Margin(WUX::ThicknessHelper::FromLengths(12, 2, 2, 1));
+                            iHdr.Padding(WUX::ThicknessHelper::FromLengths(5, 3, 5, 3));
+                            iHdr.CornerRadius(WUX::CornerRadiusHelper::FromUniformRadius(4));
+                            iHdr.Background(WUX::Media::SolidColorBrush{ Windows::UI::ColorHelper::FromArgb(30, issAccent.R, issAccent.G, issAccent.B) });
+                            WUX::Controls::ColumnDefinition icChev, icNum, icTitle, icCnt;
+                            icChev.Width(WUX::GridLengthHelper::Auto());
+                            icNum.Width(WUX::GridLengthHelper::Auto());
+                            icTitle.Width(WUX::GridLengthHelper::FromValueAndType(1, WUX::GridUnitType::Star));
+                            icCnt.Width(WUX::GridLengthHelper::Auto());
+                            iHdr.ColumnDefinitions().Append(icChev);
+                            iHdr.ColumnDefinitions().Append(icNum);
+                            iHdr.ColumnDefinitions().Append(icTitle);
+                            iHdr.ColumnDefinitions().Append(icCnt);
+
+                            WUX::Controls::FontIcon iChev;
+                            iChev.FontFamily(WUX::Media::FontFamily{ L"Segoe Fluent Icons, Segoe MDL2 Assets" });
+                            iChev.Glyph(issCollapsed ? L"\xE76C" : L"\xE70D");
+                            iChev.FontSize(8.5);
+                            iChev.Margin(WUX::ThicknessHelper::FromLengths(0, 0, 4, 0));
+                            iChev.VerticalAlignment(WUX::VerticalAlignment::Center);
+                            WUX::Controls::Grid::SetColumn(iChev, 0);
+                            iHdr.Children().Append(iChev);
+
+                            auto numTxt = WUX::Controls::TextBlock();
+                            numTxt.Text(winrt::hstring{ (itemCopy.isPr ? L"PR#" : L"#") + std::to_wstring(itemCopy.number) });
+                            numTxt.FontSize(10.5);
+                            numTxt.FontWeight(Windows::UI::Text::FontWeights::Bold());
+                            numTxt.Foreground(WUX::Media::SolidColorBrush{ issAccent });
+                            numTxt.Margin(WUX::ThicknessHelper::FromLengths(0, 0, 5, 0));
+                            numTxt.VerticalAlignment(WUX::VerticalAlignment::Center);
+                            WUX::Controls::Grid::SetColumn(numTxt, 1);
+                            iHdr.Children().Append(numTxt);
+
+                            auto tTxt = WUX::Controls::TextBlock();
+                            tTxt.Text(winrt::hstring{ itemCopy.title });
+                            tTxt.FontSize(10.5);
+                            tTxt.TextTrimming(WUX::TextTrimming::CharacterEllipsis);
+                            tTxt.MaxLines(1);
+                            tTxt.VerticalAlignment(WUX::VerticalAlignment::Center);
+                            WUX::Controls::Grid::SetColumn(tTxt, 2);
+                            iHdr.Children().Append(tTxt);
+
+                            auto cBadge = WUX::Controls::TextBlock();
+                            cBadge.Text(winrt::to_hstring(bp->rowIndices.size()));
+                            cBadge.FontSize(9.5);
+                            cBadge.Opacity(0.75);
+                            cBadge.Margin(WUX::ThicknessHelper::FromLengths(4, 0, 0, 0));
+                            cBadge.VerticalAlignment(WUX::VerticalAlignment::Center);
+                            WUX::Controls::Grid::SetColumn(cBadge, 3);
+                            iHdr.Children().Append(cBadge);
+
+                            iHdr.Tapped([weakThis, issCollapseKey](auto&&, auto&&) {
+                                if (auto p = weakThis.get())
+                                {
+                                    if (p->_collapsedSwarmIssues.count(issCollapseKey)) p->_collapsedSwarmIssues.erase(issCollapseKey);
+                                    else p->_collapsedSwarmIssues.insert(issCollapseKey);
+                                    p->_RebuildVerticalTabSidebar();
+                                }
+                            });
+                            WUX::Controls::ToolTipService::SetToolTip(iHdr, winrt::box_value(winrt::hstring{ itemCopy.title + L"\n" + itemCopy.url }));
+
+                            lvItems.Append(iHdr);
+                            _verticalDisplayTabs.emplace_back();
+                            _verticalDisplayHeaders.emplace_back();
+
+                            if (!issCollapsed)
+                            {
+                                // Inline Workspace Action Strip: Web View | Chat GPT | + Agent
+                                auto actRow = WUX::Controls::StackPanel();
+                                actRow.Orientation(WUX::Controls::Orientation::Horizontal);
+                                actRow.Spacing(4);
+                                actRow.Margin(WUX::ThicknessHelper::FromLengths(22, 1, 2, 2));
+
+                                auto webBtn = makeMiniActionBtn(L"\xE774", L"Web View", L"Open GitHub Issue/PR in Web Tab", Windows::UI::ColorHelper::FromArgb(255, 56, 189, 248));
+                                webBtn.Click([weakThis, itemCopy](auto&&, auto&&) {
+                                    if (auto p = weakThis.get())
+                                    {
+                                        const std::wstring lbl = (itemCopy.isPr ? L"PR #" : L"Issue #") + std::to_wstring(itemCopy.number);
+                                        p->_CreateWebViewTab(winrt::hstring{ itemCopy.url }, winrt::hstring{ lbl });
+                                    }
+                                });
+                                actRow.Children().Append(webBtn);
+
+                                auto gptBtn = makeMiniActionBtn(L"\xE8BD", L"Chat GPT", itemCopy.isPr ? L"Chat with ChatGPT about this PR" : L"Chat with ChatGPT about this issue", Windows::UI::ColorHelper::FromArgb(255, 16, 163, 127));
+                                gptBtn.Click([weakThis, itemCopy, defaultRepo](auto&&, auto&&) {
+                                    if (auto p = weakThis.get())
+                                    {
+                                        p->_ghSelectedRepo = defaultRepo;
+                                        p->_ChatAboutGitHubItem(itemCopy);
+                                    }
+                                });
+                                actRow.Children().Append(gptBtn);
+
+                                auto agBtn = makeMiniActionBtn(L"\xE99A", L"+ Agent", L"Spin up a new agent in this swarm for this issue", Windows::UI::ColorHelper::FromArgb(255, 168, 85, 247));
+                                agBtn.Click([weakThis, itemCopy, groupKey, defaultRepo](auto&&, auto&&) {
+                                    if (auto p = weakThis.get())
+                                    {
+                                        p->_ghSelectedRepo = defaultRepo;
+                                        std::wstring folderName = L"SmoofOS";
+                                        for (const auto& r : p->_ghRepos)
+                                        {
+                                            if (toLowerSidebar(r.slug) == toLowerSidebar(defaultRepo))
+                                            {
+                                                folderName = r.folderName;
+                                                break;
+                                            }
+                                        }
+                                        NewAgentPrefill pf;
+                                        pf.repoName = folderName;
+                                        pf.groupName = (groupKey == L"Ungrouped") ? L"" : groupKey;
+                                        const std::wstring ns = std::to_wstring(itemCopy.number);
+                                        pf.issueNumber = (itemCopy.isPr ? L"PR#" : L"#") + ns;
+                                        pf.tabTitle = folderName + L" " + pf.issueNumber;
+                                        pf.initialPrompt = L"Read AGENTS.md in this repository first, then pull GitHub " +
+                                                           std::wstring(itemCopy.isPr ? L"PR #" : L"issue #") + ns +
+                                                           L" — \"" + itemCopy.title + L"\" — following AGENTS.md.";
+                                        p->_ShowNewAgentLauncherDialog(std::move(pf));
+                                    }
+                                });
+                                actRow.Children().Append(agBtn);
+
+                                lvItems.Append(actRow);
+                                _verticalDisplayTabs.emplace_back();
+                                _verticalDisplayHeaders.emplace_back();
+
+                                // Referencing agent tabs
+                                for (const size_t ri : bp->rowIndices)
+                                {
+                                    auto& row = groupRows[ri];
+                                    if (placedTabs.insert(row.tab.get()).second)
+                                    {
+                                        auto& entry = _verticalTabEntries[row.entryIndex];
+                                        entry.refresh(true);
+                                        lvItems.Append(entry.rootGrid);
+                                        _verticalDisplayTabs.push_back(entry.tab);
+                                        _verticalDisplayHeaders.emplace_back();
+                                    }
+                                    else
+                                    {
+                                        auto linkRow = WUX::Controls::Grid();
+                                        linkRow.Margin(WUX::ThicknessHelper::FromLengths(24, 1, 2, 1));
+                                        linkRow.Padding(WUX::ThicknessHelper::FromLengths(6, 3, 6, 3));
+                                        linkRow.CornerRadius(WUX::CornerRadiusHelper::FromUniformRadius(3));
+                                        linkRow.Background(WUX::Media::SolidColorBrush{ Windows::UI::ColorHelper::FromArgb(18, 255, 255, 255) });
+                                        auto lt = WUX::Controls::TextBlock();
+                                        lt.Text(winrt::hstring{ L"↗ " + std::wstring{ row.tab->Title() } });
+                                        lt.FontSize(10.5);
+                                        lt.Opacity(0.8);
+                                        lt.TextTrimming(WUX::TextTrimming::CharacterEllipsis);
+                                        linkRow.Children().Append(lt);
+                                        auto weakTarget = row.tab->get_weak();
+                                        linkRow.Tapped([weakThis, weakTarget](auto&&, auto&&) {
+                                            auto p = weakThis.get();
+                                            auto t = weakTarget.get();
+                                            if (!p || !t) return;
+                                            if (auto idx = p->_GetTabIndex(*t))
+                                            {
+                                                p->_SelectTab(*idx);
+                                            }
+                                        });
+                                        lvItems.Append(linkRow);
+                                        _verticalDisplayTabs.emplace_back();
+                                        _verticalDisplayHeaders.emplace_back();
+                                    }
+                                }
+                            }
+                        }
+
+                        if (!noIssueRows.empty())
+                        {
+                            auto nHdr = WUX::Controls::TextBlock();
+                            nHdr.Text(winrt::hstring{ L"No Issue Linked (" + std::to_wstring(noIssueRows.size()) + L")" });
+                            nHdr.FontSize(10);
+                            nHdr.Opacity(0.55);
+                            nHdr.Margin(WUX::ThicknessHelper::FromLengths(14, 4, 0, 1));
+                            lvItems.Append(nHdr);
+                            _verticalDisplayTabs.emplace_back();
+                            _verticalDisplayHeaders.emplace_back();
+
+                            for (const size_t ri : noIssueRows)
+                            {
+                                auto& row = groupRows[ri];
+                                if (placedTabs.insert(row.tab.get()).second)
+                                {
+                                    auto& entry = _verticalTabEntries[row.entryIndex];
+                                    entry.refresh(true);
+                                    lvItems.Append(entry.rootGrid);
+                                    _verticalDisplayTabs.push_back(entry.tab);
+                                    _verticalDisplayHeaders.emplace_back();
+                                    appendCapturedRefRows(entry.tab.get(), true);
+                                }
+                            }
+                        }
+                    }
+                    else
+                    {
+                        for (const auto& row : groupRows)
+                        {
+                            auto& entry = _verticalTabEntries[row.entryIndex];
+                            entry.refresh(true);
+                            lvItems.Append(entry.rootGrid);
+                            _verticalDisplayTabs.push_back(entry.tab);
+                            _verticalDisplayHeaders.emplace_back();
+                            appendCapturedRefRows(entry.tab.get(), true);
+                        }
+                    }
+                }
+            }
+
+            if (_sidebarGroupMode == SidebarGroupMode::BySwarmIssue)
+            {
+                const std::wstring defaultRepo = _ghSelectedRepo.empty() ? L"WillEastbury/SmoofOS" : _ghSelectedRepo;
+                const auto cacheKey = toLowerSidebar(defaultRepo);
+                _EnsureOpenGitHubCacheForRepo(defaultRepo);
+                const auto cacheIt = _ghOpenCache.find(cacheKey);
+                std::unordered_set<int> referencedNums;
+                for (uint32_t ti = 0; ti < _tabs.Size(); ++ti)
+                {
+                    if (auto t = _GetTabImpl(_tabs.GetAt(ti)))
+                    {
+                        const std::wstring wIss{ t->GetWorkingIssue() };
+                        if (const auto hp = wIss.find(L'#'); hp != std::wstring::npos)
+                        {
+                            const int n = _wtoi(wIss.c_str() + hp + 1);
+                            if (n > 0) referencedNums.insert(n);
+                        }
+                        for (const auto& r : t->GetCapturedGitHubRefs())
+                        {
+                            referencedNums.insert(r.number);
+                        }
+                    }
+                }
+
+                std::vector<GitHubCliHelper::GhItem> unassigned;
+                if (cacheIt != _ghOpenCache.end())
+                {
+                    for (const auto& kv : cacheIt->second.openIssues)
+                    {
+                        if (referencedNums.find(kv.first) == referencedNums.end())
+                        {
+                            unassigned.push_back(kv.second);
+                        }
+                    }
+                    std::sort(unassigned.begin(), unassigned.end(), [](const auto& a, const auto& b) {
+                        return a.number > b.number;
+                    });
+                    if (unassigned.size() > 25) unassigned.resize(25);
+                }
+
+                const std::wstring unKey = L"__UNASSIGNED_OPEN_ISSUES__";
+                const bool unCollapsed = (_collapsedSwarmIssues.find(unKey) != _collapsedSwarmIssues.end());
+                auto uHdr = WUX::Controls::Grid();
+                uHdr.Margin(WUX::ThicknessHelper::FromLengths(0, 6, 0, 1));
+                uHdr.Padding(WUX::ThicknessHelper::FromLengths(5, 3, 5, 3));
+                uHdr.CornerRadius(WUX::CornerRadiusHelper::FromUniformRadius(4));
+                uHdr.Background(WUX::Media::SolidColorBrush{ Windows::UI::ColorHelper::FromArgb(26, 245, 158, 11) });
+                auto ut = WUX::Controls::TextBlock();
+                ut.Text(winrt::hstring{ (unCollapsed ? L"\u25B8 " : L"\u25BE ") + std::wstring(L"Open Issues — No Agent Yet (") + std::to_wstring(unassigned.size()) + L")" });
+                ut.FontSize(11);
+                ut.FontWeight(Windows::UI::Text::FontWeights::SemiBold());
+                uHdr.Children().Append(ut);
+                uHdr.Tapped([weakThis, unKey](auto&&, auto&&) {
+                    if (auto p = weakThis.get())
+                    {
+                        if (p->_collapsedSwarmIssues.count(unKey)) p->_collapsedSwarmIssues.erase(unKey);
+                        else p->_collapsedSwarmIssues.insert(unKey);
+                        p->_RebuildVerticalTabSidebar();
+                    }
+                });
+                lvItems.Append(uHdr);
+                _verticalDisplayTabs.emplace_back();
+                _verticalDisplayHeaders.emplace_back();
+
+                if (!unCollapsed)
+                {
+                    if (cacheIt == _ghOpenCache.end() || !cacheIt->second.loaded)
+                    {
+                        auto loadingTxt = WUX::Controls::TextBlock();
+                        loadingTxt.Text(L"  Loading open issues...");
+                        loadingTxt.FontSize(10.5);
+                        loadingTxt.Opacity(0.6);
+                        lvItems.Append(loadingTxt);
+                        _verticalDisplayTabs.emplace_back();
+                        _verticalDisplayHeaders.emplace_back();
+                    }
+                    else
+                    {
+                        for (const auto& iss : unassigned)
+                        {
+                            auto card = WUX::Controls::StackPanel();
+                            card.Spacing(3);
+                            card.Margin(WUX::ThicknessHelper::FromLengths(8, 1, 2, 2));
+                            card.Padding(WUX::ThicknessHelper::FromLengths(6, 4, 6, 4));
+                            card.CornerRadius(WUX::CornerRadiusHelper::FromUniformRadius(4));
+                            card.Background(WUX::Media::SolidColorBrush{ Windows::UI::ColorHelper::FromArgb(14, 255, 255, 255) });
+
+                            auto lt = WUX::Controls::TextBlock();
+                            lt.Text(winrt::hstring{ L"#" + std::to_wstring(iss.number) + L" " + iss.title });
+                            lt.FontSize(10.5);
+                            lt.TextTrimming(WUX::TextTrimming::CharacterEllipsis);
+                            lt.MaxLines(1);
+                            card.Children().Append(lt);
+
+                            auto ar = WUX::Controls::StackPanel();
+                            ar.Orientation(WUX::Controls::Orientation::Horizontal);
+                            ar.Spacing(4);
+                            auto addCardBtn = [&ar](const wchar_t* label, Windows::UI::Color tint, std::function<void()> fn) {
+                                auto b = WUX::Controls::Button();
+                                b.Content(winrt::box_value(label));
+                                b.FontSize(9.5);
+                                b.Padding(WUX::ThicknessHelper::FromLengths(6, 1, 6, 1));
+                                b.MinHeight(20);
+                                b.Background(WUX::Media::SolidColorBrush{ Windows::UI::ColorHelper::FromArgb(40, tint.R, tint.G, tint.B) });
+                                b.BorderThickness(WUX::ThicknessHelper::FromUniformLength(0));
+                                b.Click([fn = std::move(fn)](auto&&, auto&&) { fn(); });
+                                ar.Children().Append(b);
+                            };
+                            addCardBtn(L"Web", Windows::UI::ColorHelper::FromArgb(255, 56, 189, 248), [weakThis, iss]() {
+                                if (auto p = weakThis.get()) p->_CreateWebViewTab(winrt::hstring{ iss.url }, winrt::hstring{ L"Issue #" + std::to_wstring(iss.number) });
+                            });
+                            addCardBtn(L"Discuss GPT", Windows::UI::ColorHelper::FromArgb(255, 16, 163, 127), [weakThis, iss, defaultRepo]() {
+                                if (auto p = weakThis.get())
+                                {
+                                    p->_ghSelectedRepo = defaultRepo;
+                                    p->_ChatAboutGitHubItem(iss);
+                                }
+                            });
+                            addCardBtn(L"+ Agent", Windows::UI::ColorHelper::FromArgb(255, 168, 85, 247), [weakThis, iss, defaultRepo]() {
+                                if (auto p = weakThis.get())
+                                {
+                                    p->_ghSelectedRepo = defaultRepo;
+                                    p->_SpinUpAgentForGitHubItem(iss);
+                                }
+                            });
+                            card.Children().Append(ar);
+                            lvItems.Append(card);
+                            _verticalDisplayTabs.emplace_back();
+                            _verticalDisplayHeaders.emplace_back();
+                        }
+                    }
+                }
+            }
+
+            if (auto toggleBtn = this->SidebarCollapseToggleButton())
+            {
+                toggleBtn.Content(winrt::box_value(anyExpanded ? L"\xE70D" : L"\xE76C"));
+            }
+        }
+
+        if (!_isModalOverlayOpen)
+        {
+            _SyncVerticalTabSelection();
         }
     }
 
-    // Vertical tab sidebar: remove an entry at the given index
-    void TerminalPage::_RemoveVerticalTabEntry(uint32_t index)
+    void TerminalPage::_MoveSidebarGroup(const std::wstring& groupKey, int delta)
     {
-        if (_verticalTabListView && index < _verticalTabListView.Items().Size())
+        // Seed _sidebarGroupOrder from the currently displayed headers
+        std::vector<std::wstring> current;
+        for (const auto& h : _verticalDisplayHeaders)
         {
-            _verticalTabListView.Items().RemoveAt(index);
+            if (!h.empty())
+            {
+                current.push_back(h);
+            }
         }
+        if (current.size() < 2)
+        {
+            return;
+        }
+        _sidebarGroupOrder = std::move(current);
+        auto it = std::find(_sidebarGroupOrder.begin(), _sidebarGroupOrder.end(), groupKey);
+        if (it == _sidebarGroupOrder.end())
+        {
+            return;
+        }
+        const int idx = gsl::narrow_cast<int>(it - _sidebarGroupOrder.begin());
+        const int target = idx + delta;
+        if (target < 0 || target >= gsl::narrow_cast<int>(_sidebarGroupOrder.size()))
+        {
+            return;
+        }
+        std::swap(_sidebarGroupOrder[static_cast<size_t>(idx)], _sidebarGroupOrder[static_cast<size_t>(target)]);
+        _SaveSidebarPreferences();
+        _RebuildVerticalTabSidebar();
+    }
+
+    void TerminalPage::_MoveTabInSidebar(const winrt::com_ptr<Tab>& tabImpl, int delta)
+    {
+        if (!tabImpl)
+        {
+            return;
+        }
+        const auto currentIdxOpt = _GetTabIndex(*tabImpl);
+        if (!currentIdxOpt)
+        {
+            return;
+        }
+        const uint32_t currentIdx = *currentIdxOpt;
+
+        // If grouped & manual sort, swap with nearest sibling in the same displayed group
+        if (_sidebarGroupMode != SidebarGroupMode::Flat && _sidebarSortMode == SidebarSortMode::Manual)
+        {
+            int dispIdx = -1;
+            for (size_t i = 0; i < _verticalDisplayTabs.size(); ++i)
+            {
+                if (auto t = _verticalDisplayTabs[i].get(); t && t.get() == tabImpl.get())
+                {
+                    dispIdx = gsl::narrow_cast<int>(i);
+                    break;
+                }
+            }
+            if (dispIdx >= 0)
+            {
+                const int neighborDisp = dispIdx + delta;
+                if (neighborDisp >= 0 &&
+                    neighborDisp < gsl::narrow_cast<int>(_verticalDisplayTabs.size()) &&
+                    _verticalDisplayHeaders[static_cast<size_t>(neighborDisp)].empty())
+                {
+                    if (auto neighborTab = _verticalDisplayTabs[static_cast<size_t>(neighborDisp)].get())
+                    {
+                        if (auto neighborIdxOpt = _GetTabIndex(*neighborTab))
+                        {
+                            _TryMoveTab(currentIdx, gsl::narrow_cast<int32_t>(*neighborIdxOpt));
+                            return;
+                        }
+                    }
+                }
+            }
+        }
+
+        const int32_t targetIdx = gsl::narrow_cast<int32_t>(currentIdx) + delta;
+        if (targetIdx >= 0 && targetIdx < gsl::narrow_cast<int32_t>(_tabs.Size()))
+        {
+            _TryMoveTab(currentIdx, targetIdx);
+        }
+    }
+
+    void TerminalPage::_OnSidebarGroupByChanged(const IInspectable& /*sender*/, const WUX::Controls::SelectionChangedEventArgs& /*args*/)
+    {
+        if (_initializingSidebarControls)
+        {
+            return;
+        }
+        if (auto combo = this->SidebarGroupByCombo())
+        {
+            const int idx = combo.SelectedIndex();
+            if (idx >= 0 && idx <= 4)
+            {
+                _sidebarGroupMode = static_cast<SidebarGroupMode>(idx);
+                _sidebarGroupOrder.clear();
+                _SaveSidebarPreferences();
+                if (_sidebarGroupMode == SidebarGroupMode::BySwarmIssue)
+                {
+                    _EnsureOpenGitHubCacheForRepo(_ghSelectedRepo);
+                }
+                _RebuildVerticalTabSidebar();
+            }
+        }
+    }
+
+    void TerminalPage::_OnSidebarSortByChanged(const IInspectable& /*sender*/, const WUX::Controls::SelectionChangedEventArgs& /*args*/)
+    {
+        if (_initializingSidebarControls)
+        {
+            return;
+        }
+        if (auto combo = this->SidebarSortByCombo())
+        {
+            const int idx = combo.SelectedIndex();
+            if (idx >= 0 && idx <= 4)
+            {
+                _sidebarSortMode = static_cast<SidebarSortMode>(idx);
+                _SaveSidebarPreferences();
+                _RebuildVerticalTabSidebar();
+            }
+        }
+    }
+
+    void TerminalPage::_OnSidebarCollapseToggleClick(const IInspectable& /*sender*/, const WUX::RoutedEventArgs& /*args*/)
+    {
+        if (_sidebarGroupMode == SidebarGroupMode::Flat)
+        {
+            return;
+        }
+        bool anyExpanded = false;
+        std::vector<std::wstring> headers;
+        for (const auto& h : _verticalDisplayHeaders)
+        {
+            if (!h.empty())
+            {
+                headers.push_back(h);
+                if (_collapsedSidebarGroups.find(h) == _collapsedSidebarGroups.end())
+                {
+                    anyExpanded = true;
+                }
+            }
+        }
+        if (anyExpanded)
+        {
+            for (const auto& h : headers)
+            {
+                _collapsedSidebarGroups.insert(h);
+            }
+        }
+        else
+        {
+            _collapsedSidebarGroups.clear();
+        }
+        _RebuildVerticalTabSidebar();
+    }
+
+    void TerminalPage::_CloseModalOverlay()
+    {
+        if (auto host = this->ModalOverlayHost())
+        {
+            host.Children().Clear();
+            host.Visibility(WUX::Visibility::Collapsed);
+        }
+        _isModalOverlayOpen = false;
+        WebViewPaneContent::SetOverlaySuppressed(false);
+        _FocusCurrentTab(false);
+    }
+
+    void TerminalPage::_ShowModalOverlay(const winrt::hstring& title,
+                                         const WUX::UIElement& body,
+                                         const winrt::hstring& primaryText,
+                                         std::function<void()> onPrimary,
+                                         const winrt::hstring& secondaryText,
+                                         std::function<void()> onSecondary,
+                                         const winrt::hstring& closeText,
+                                         const WUX::Controls::Control& initialFocus,
+                                         WUX::Controls::Button* outPrimaryButton)
+    {
+        auto host = this->ModalOverlayHost();
+        if (!host)
+        {
+            return;
+        }
+
+        host.Children().Clear();
+
+        // Pick crisp card colors that match the active theme
+        bool isLight = false;
+        if (_settings)
+        {
+            const auto theme = _settings.GlobalSettings().CurrentTheme();
+            if (theme && theme.RequestedTheme() == WUX::ElementTheme::Light)
+            {
+                isLight = true;
+            }
+        }
+        const auto cardBg = isLight ? Windows::UI::ColorHelper::FromArgb(255, 248, 248, 248)
+                                    : Windows::UI::ColorHelper::FromArgb(255, 36, 36, 40);
+        const auto cardBorder = isLight ? Windows::UI::ColorHelper::FromArgb(255, 200, 200, 205)
+                                        : Windows::UI::ColorHelper::FromArgb(255, 78, 78, 86);
+        const auto fgColor = isLight ? Windows::UI::Colors::Black()
+                                     : Windows::UI::Colors::White();
+
+        auto card = WUX::Controls::Border();
+        card.Background(WUX::Media::SolidColorBrush{ cardBg });
+        card.BorderBrush(WUX::Media::SolidColorBrush{ cardBorder });
+        card.BorderThickness(WUX::ThicknessHelper::FromUniformLength(1));
+        card.CornerRadius(WUX::CornerRadiusHelper::FromUniformRadius(8));
+        card.Padding(WUX::ThicknessHelper::FromUniformLength(20));
+        card.HorizontalAlignment(WUX::HorizontalAlignment::Center);
+        card.VerticalAlignment(WUX::VerticalAlignment::Center);
+        card.MaxWidth(640);
+        card.MaxHeight(680);
+        card.RequestedTheme(isLight ? WUX::ElementTheme::Light : WUX::ElementTheme::Dark);
+
+        auto layout = WUX::Controls::Grid();
+        WUX::Controls::RowDefinition rTitle, rBody, rButtons;
+        rTitle.Height(WUX::GridLengthHelper::Auto());
+        rBody.Height(WUX::GridLengthHelper::FromValueAndType(1, WUX::GridUnitType::Star));
+        rButtons.Height(WUX::GridLengthHelper::Auto());
+        layout.RowDefinitions().Append(rTitle);
+        layout.RowDefinitions().Append(rBody);
+        layout.RowDefinitions().Append(rButtons);
+
+        auto titleBlock = WUX::Controls::TextBlock();
+        titleBlock.Text(title);
+        titleBlock.FontSize(18);
+        titleBlock.FontWeight(Windows::UI::Text::FontWeights::SemiBold());
+        titleBlock.Foreground(WUX::Media::SolidColorBrush{ fgColor });
+        titleBlock.Margin(WUX::ThicknessHelper::FromLengths(0, 0, 0, 12));
+        WUX::Controls::Grid::SetRow(titleBlock, 0);
+        layout.Children().Append(titleBlock);
+
+        auto scroller = WUX::Controls::ScrollViewer();
+        scroller.VerticalScrollBarVisibility(WUX::Controls::ScrollBarVisibility::Auto);
+        scroller.HorizontalScrollBarVisibility(WUX::Controls::ScrollBarVisibility::Disabled);
+        scroller.Content(body);
+        WUX::Controls::Grid::SetRow(scroller, 1);
+        layout.Children().Append(scroller);
+
+        auto btnPanel = WUX::Controls::StackPanel();
+        btnPanel.Orientation(WUX::Controls::Orientation::Horizontal);
+        btnPanel.HorizontalAlignment(WUX::HorizontalAlignment::Right);
+        btnPanel.Spacing(8);
+        btnPanel.Margin(WUX::ThicknessHelper::FromLengths(0, 16, 0, 0));
+
+        auto weakThis = get_weak();
+
+        if (!primaryText.empty())
+        {
+            auto primaryBtn = WUX::Controls::Button();
+            primaryBtn.Content(winrt::box_value(primaryText));
+            primaryBtn.MinWidth(88);
+            primaryBtn.Background(WUX::Media::SolidColorBrush{ Windows::UI::ColorHelper::FromArgb(255, 0, 120, 212) });
+            primaryBtn.Foreground(WUX::Media::SolidColorBrush{ Windows::UI::Colors::White() });
+            primaryBtn.Click([weakThis, onPrimary = std::move(onPrimary)](auto&&, auto&&) {
+                if (onPrimary)
+                {
+                    onPrimary();
+                }
+                if (auto p = weakThis.get())
+                {
+                    p->_CloseModalOverlay();
+                }
+            });
+            btnPanel.Children().Append(primaryBtn);
+            if (outPrimaryButton)
+            {
+                *outPrimaryButton = primaryBtn;
+            }
+        }
+
+        if (!secondaryText.empty())
+        {
+            auto secondaryBtn = WUX::Controls::Button();
+            secondaryBtn.Content(winrt::box_value(secondaryText));
+            secondaryBtn.MinWidth(88);
+            secondaryBtn.Click([weakThis, onSecondary = std::move(onSecondary)](auto&&, auto&&) {
+                if (onSecondary)
+                {
+                    onSecondary();
+                }
+                if (auto p = weakThis.get())
+                {
+                    p->_CloseModalOverlay();
+                }
+            });
+            btnPanel.Children().Append(secondaryBtn);
+        }
+
+        if (!closeText.empty())
+        {
+            auto closeBtn = WUX::Controls::Button();
+            closeBtn.Content(winrt::box_value(closeText));
+            closeBtn.MinWidth(88);
+            closeBtn.Click([weakThis](auto&&, auto&&) {
+                if (auto p = weakThis.get())
+                {
+                    p->_CloseModalOverlay();
+                }
+            });
+            btnPanel.Children().Append(closeBtn);
+        }
+
+        WUX::Controls::Grid::SetRow(btnPanel, 2);
+        layout.Children().Append(btnPanel);
+
+        card.Child(layout);
+
+        card.KeyDown([weakThis](auto&&, const WUX::Input::KeyRoutedEventArgs& e) {
+            if (e.Key() == Windows::System::VirtualKey::Escape)
+            {
+                if (auto p = weakThis.get())
+                {
+                    p->_CloseModalOverlay();
+                }
+                e.Handled(true);
+            }
+        });
+
+        host.Children().Append(card);
+        host.Visibility(WUX::Visibility::Visible);
+        _isModalOverlayOpen = true;
+        WebViewPaneContent::SetOverlaySuppressed(true);
+
+        if (initialFocus)
+        {
+            Dispatcher().RunAsync(CoreDispatcherPriority::Low, [initialFocus]() {
+                initialFocus.Focus(WUX::FocusState::Programmatic);
+                if (auto tb = initialFocus.try_as<WUX::Controls::TextBox>())
+                {
+                    tb.SelectAll();
+                }
+            });
+        }
+    }
+
+    void TerminalPage::_ShowTabRenameMetadataDialog(winrt::com_ptr<Tab> tabImpl)
+    {
+        if (!tabImpl)
+        {
+            return;
+        }
+        auto weakThis = get_weak();
+        auto weakTab = tabImpl->get_weak();
+
+        Dispatcher().RunAsync(CoreDispatcherPriority::Normal, [weakThis, weakTab]() {
+            auto page = weakThis.get();
+            auto t = weakTab.get();
+            if (!page || !t)
+            {
+                return;
+            }
+
+            auto panel = WUX::Controls::StackPanel();
+            panel.Spacing(8);
+            panel.MinWidth(400);
+
+            auto titleLabel = WUX::Controls::TextBlock();
+            titleLabel.Text(L"Title override (leave blank for automatic title):");
+            panel.Children().Append(titleLabel);
+
+            auto titleBox = WUX::Controls::TextBox();
+            titleBox.Text(t->GetTabText());
+            titleBox.PlaceholderText(t->Title());
+            panel.Children().Append(titleBox);
+
+            auto issueLabel = WUX::Controls::TextBlock();
+            issueLabel.Text(L"GitHub issue:");
+            panel.Children().Append(issueLabel);
+
+            auto issueBox = WUX::Controls::TextBox();
+            issueBox.Text(t->GetWorkingIssue());
+            issueBox.PlaceholderText(L"#123 or repo#123");
+            panel.Children().Append(issueBox);
+
+            auto folderLabel = WUX::Controls::TextBlock();
+            folderLabel.Text(L"Working folder override:");
+            panel.Children().Append(folderLabel);
+
+            auto folderBox = WUX::Controls::TextBox();
+            folderBox.Text(t->GetWorkingFolderOverride());
+            folderBox.PlaceholderText(t->GetEffectiveWorkingFolder());
+            panel.Children().Append(folderBox);
+
+            auto agentLabel = WUX::Controls::TextBlock();
+            agentLabel.Text(L"Agent / command override:");
+            panel.Children().Append(agentLabel);
+
+            auto agentBox = WUX::Controls::TextBox();
+            agentBox.Text(t->GetAgentCommandOverride());
+            agentBox.PlaceholderText(t->GetEffectiveAgentCommand());
+            panel.Children().Append(agentBox);
+
+            auto groupLabel = WUX::Controls::TextBlock();
+            groupLabel.Text(L"Group / Swarm:");
+            panel.Children().Append(groupLabel);
+
+            auto groupBox = WUX::Controls::TextBox();
+            groupBox.Text(t->GetGroupName());
+            groupBox.PlaceholderText(L"e.g. Swarm A, Release 1.0, Backend");
+            panel.Children().Append(groupBox);
+
+            auto applySave = [weakTab, titleBox, issueBox, folderBox, agentBox, groupBox]() {
+                if (auto tab = weakTab.get())
+                {
+                    const auto newTitle = titleBox.Text();
+                    if (!newTitle.empty())
+                    {
+                        tab->SetTabText(newTitle);
+                    }
+                    else
+                    {
+                        tab->ResetTabText();
+                    }
+                    tab->SetTabMetadata(issueBox.Text(), folderBox.Text(), agentBox.Text(), groupBox.Text());
+                }
+            };
+
+            auto onEnterKey = [weakThis, applySave](auto&&, const WUX::Input::KeyRoutedEventArgs& e) {
+                if (e.Key() == Windows::System::VirtualKey::Enter)
+                {
+                    applySave();
+                    if (auto p = weakThis.get())
+                    {
+                        p->_CloseModalOverlay();
+                    }
+                    e.Handled(true);
+                }
+            };
+            titleBox.KeyDown(onEnterKey);
+            issueBox.KeyDown(onEnterKey);
+            folderBox.KeyDown(onEnterKey);
+            agentBox.KeyDown(onEnterKey);
+            groupBox.KeyDown(onEnterKey);
+
+            auto onReset = [weakTab]() {
+                if (auto tab = weakTab.get())
+                {
+                    tab->ResetTabText();
+                    tab->ResetTabMetadata();
+                }
+            };
+
+            page->_ShowModalOverlay(L"Rename Tab & Set Metadata",
+                                    panel,
+                                    L"Save",
+                                    applySave,
+                                    L"Reset",
+                                    onReset,
+                                    L"Cancel",
+                                    titleBox);
+        });
+    }
+
+    // Vertical tab sidebar: remove entry and rebuild grouped view
+    void TerminalPage::_RemoveVerticalTabEntry(uint32_t /*index*/)
+    {
+        if (!_verticalTabListView)
+        {
+            return;
+        }
+        // Keep only entries still present in _tabs
+        std::unordered_set<Tab*> liveTabs;
+        for (uint32_t i = 0; i < _tabs.Size(); ++i)
+        {
+            if (auto t = _GetTabImpl(_tabs.GetAt(i)))
+            {
+                liveTabs.insert(t.get());
+            }
+        }
+        for (auto it = _expandedTabPrRefs.begin(); it != _expandedTabPrRefs.end();)
+        {
+            if (liveTabs.find(*it) == liveTabs.end()) it = _expandedTabPrRefs.erase(it);
+            else ++it;
+        }
+        for (auto it = _expandedTabIssueRefs.begin(); it != _expandedTabIssueRefs.end();)
+        {
+            if (liveTabs.find(*it) == liveTabs.end()) it = _expandedTabIssueRefs.erase(it);
+            else ++it;
+        }
+        _verticalTabEntries.erase(
+            std::remove_if(_verticalTabEntries.begin(), _verticalTabEntries.end(), [&liveTabs](const VerticalTabEntry& e) {
+                auto t = e.tab.get();
+                return !t || liveTabs.find(t.get()) == liveTabs.end();
+            }),
+            _verticalTabEntries.end());
+
+        _RebuildVerticalTabSidebar();
     }
 
     // Vertical tab sidebar: update the title at the given index
@@ -6334,20 +10662,47 @@ namespace winrt::TerminalApp::implementation
         }
     }
 
-    // Vertical tab sidebar: selection changed handler
+    // Vertical tab sidebar: selection changed handler (supports accordion headers + tabs)
     void TerminalPage::_OnVerticalTabSelectionChanged(const IInspectable& /*sender*/, const WUX::Controls::SelectionChangedEventArgs& /*eventArgs*/)
     {
-        if (_syncingTabSelection || _removing || _rearranging)
+        if (_syncingTabSelection || _removing || _rearranging || _rebuildingSidebar)
         {
             return;
         }
 
-        auto selectedIndex = _verticalTabListView.SelectedIndex();
-        if (selectedIndex >= 0 && selectedIndex < gsl::narrow_cast<int32_t>(_tabs.Size()))
+        const auto selectedIndex = _verticalTabListView.SelectedIndex();
+        if (selectedIndex < 0)
         {
-            _syncingTabSelection = true;
-            _SelectTab(selectedIndex);
-            _syncingTabSelection = false;
+            return;
+        }
+        const auto idx = static_cast<size_t>(selectedIndex);
+        if (idx < _verticalDisplayHeaders.size() && !_verticalDisplayHeaders[idx].empty())
+        {
+            // Clicked an accordion group header — toggle collapse/expand
+            const auto groupKey = _verticalDisplayHeaders[idx];
+            if (_collapsedSidebarGroups.find(groupKey) != _collapsedSidebarGroups.end())
+            {
+                _collapsedSidebarGroups.erase(groupKey);
+            }
+            else
+            {
+                _collapsedSidebarGroups.insert(groupKey);
+            }
+            _RebuildVerticalTabSidebar();
+            return;
+        }
+
+        if (idx < _verticalDisplayTabs.size())
+        {
+            if (auto t = _verticalDisplayTabs[idx].get())
+            {
+                if (auto tabIdx = _GetTabIndex(*t))
+                {
+                    _syncingTabSelection = true;
+                    _SelectTab(*tabIdx);
+                    _syncingTabSelection = false;
+                }
+            }
         }
     }
 
@@ -6493,106 +10848,559 @@ namespace winrt::TerminalApp::implementation
         }
     }
 
-    // Copilot Session Picker: enumerate sessions from ~/.copilot/session-state/
-    std::vector<TerminalPage::CopilotSessionInfo> TerminalPage::_EnumerateCopilotSessions()
+    void TerminalPage::_OnNewAgentButtonClick(const IInspectable& /*sender*/, const WUX::RoutedEventArgs& /*eventArgs*/)
     {
-        namespace fs = std::filesystem;
-        std::vector<CopilotSessionInfo> sessions;
+        _ShowNewAgentLauncherDialog();
+    }
 
-        try
-        {
-            auto userProfile = wil::GetEnvironmentVariableW<std::wstring>(L"USERPROFILE");
-            fs::path sessionDir = fs::path(userProfile) / L".copilot" / L"session-state";
+    void TerminalPage::_ShowNewAgentLauncherDialog(std::optional<NewAgentPrefill> prefill)
+    {
+        auto weakThis = get_weak();
 
-            if (!fs::exists(sessionDir))
-                return sessions;
+        Dispatcher().RunAsync(CoreDispatcherPriority::Normal, [weakThis, prefill = std::move(prefill)]() {
+            auto self = weakThis.get();
+            if (!self)
+                return;
 
-            for (const auto& entry : fs::directory_iterator(sessionDir))
+            struct ProfileChoice
             {
-                if (!entry.is_directory())
-                    continue;
+                Profile profile{ nullptr };
+                std::wstring agentShort;
+                std::wstring displayName;
+            };
 
-                CopilotSessionInfo info{};
-                info.id = entry.path().filename().wstring();
-
-                // Try to read metadata from plan.md or other files
-                auto planFile = entry.path() / L"plan.md";
-                if (fs::exists(planFile))
+            auto detectAgentFromText = [](std::wstring_view text) -> std::wstring {
+                const auto lower = toLowerSidebar(text);
+                if (lower.find(L"grok") != std::wstring::npos) return L"grok";
+                if (lower.find(L"antigravity") != std::wstring::npos ||
+                    lower.find(L"agy.exe") != std::wstring::npos ||
+                    lower == L"agy" ||
+                    lower.find(L"agy ") != std::wstring::npos ||
+                    lower.find(L"\\agy") != std::wstring::npos ||
+                    lower.find(L"/agy") != std::wstring::npos)
                 {
-                    std::wifstream planStream(planFile);
-                    if (planStream.is_open())
+                    return L"agy";
+                }
+                if (lower.find(L"opencode") != std::wstring::npos) return L"opencode";
+                if (lower.find(L"codex") != std::wstring::npos) return L"codex";
+                if (lower.find(L"copilot") != std::wstring::npos) return L"copilot";
+                if (lower.find(L"claude") != std::wstring::npos) return L"claude";
+                return {};
+            };
+
+            auto profiles = std::make_shared<std::vector<ProfileChoice>>();
+            if (self->_settings)
+            {
+                for (const auto& p : self->_settings.ActiveProfiles())
+                {
+                    const std::wstring pName{ p.Name() };
+                    const std::wstring pCmd{ p.Commandline() };
+                    std::wstring agent = detectAgentFromText(pCmd);
+                    if (agent.empty())
                     {
-                        std::wstring firstLine;
-                        if (std::getline(planStream, firstLine))
+                        agent = detectAgentFromText(pName);
+                    }
+                    ProfileChoice ch{};
+                    ch.profile = p;
+                    ch.agentShort = agent;
+                    ch.displayName = agent.empty() ? pName : (pName + L" (" + agent + L")");
+                    profiles->push_back(std::move(ch));
+                }
+            }
+            // Ensure Claude Code is always selectable even if no dedicated profile exists yet
+            const bool hasClaudeProfile = std::any_of(profiles->begin(), profiles->end(), [](const ProfileChoice& c) {
+                return c.agentShort == L"claude";
+            });
+            if (!hasClaudeProfile && self->_settings)
+            {
+                auto fallbackProfile = self->_settings.FindProfile(self->_settings.GlobalSettings().DefaultProfile());
+                if (!fallbackProfile && self->_settings.ActiveProfiles().Size() > 0)
+                {
+                    fallbackProfile = self->_settings.ActiveProfiles().GetAt(0);
+                }
+                if (fallbackProfile)
+                {
+                    ProfileChoice ch{};
+                    ch.profile = fallbackProfile;
+                    ch.agentShort = L"claude";
+                    ch.displayName = L"Claude Code (claude)";
+                    profiles->push_back(std::move(ch));
+                }
+            }
+            // Sort recognized agent profiles to the top
+            std::stable_sort(profiles->begin(), profiles->end(), [](const ProfileChoice& a, const ProfileChoice& b) {
+                const bool aIsAgent = !a.agentShort.empty();
+                const bool bIsAgent = !b.agentShort.empty();
+                if (aIsAgent != bIsAgent) return aIsAgent;
+                return toLowerSidebar(a.displayName) < toLowerSidebar(b.displayName);
+            });
+
+            auto repos = std::make_shared<std::vector<AgentSessionEnumerator::RepoInfo>>(
+                AgentSessionEnumerator::EnumerateSourceGitRepos(L"C:\\source"));
+
+            auto existingSwarms = std::make_shared<std::vector<std::wstring>>();
+            {
+                std::unordered_set<std::wstring> seenSwarmLow;
+                auto addSwarm = [&existingSwarms, &seenSwarmLow](const std::wstring& raw) {
+                    const std::wstring trimmed = AgentSessionEnumerator::detail::TrimW(raw);
+                    if (!trimmed.empty() && seenSwarmLow.insert(toLowerSidebar(trimmed)).second)
+                    {
+                        existingSwarms->push_back(trimmed);
+                    }
+                };
+                for (uint32_t i = 0; i < self->_tabs.Size(); ++i)
+                {
+                    if (auto tabImpl = _GetTabImpl(self->_tabs.GetAt(i)))
+                    {
+                        addSwarm(std::wstring{ tabImpl->GetGroupName() });
+                    }
+                }
+                for (const auto& rec : self->_pendingManagedRestores)
+                {
+                    addSwarm(rec.swarmGroup);
+                }
+                std::sort(existingSwarms->begin(), existingSwarms->end(), [](const std::wstring& a, const std::wstring& b) {
+                    return toLowerSidebar(a) < toLowerSidebar(b);
+                });
+            }
+            const int32_t newSwarmIdx = gsl::narrow_cast<int32_t>(existingSwarms->size()) + 1;
+
+            auto panel = WUX::Controls::StackPanel();
+            panel.Spacing(8);
+            panel.MinWidth(520);
+
+            // Profile selector
+            auto profileLabel = WUX::Controls::TextBlock();
+            profileLabel.Text(L"Agent / Profile:");
+            panel.Children().Append(profileLabel);
+
+            auto profileCombo = WUX::Controls::ComboBox();
+            profileCombo.HorizontalAlignment(WUX::HorizontalAlignment::Stretch);
+            for (const auto& ch : *profiles)
+            {
+                profileCombo.Items().Append(winrt::box_value(winrt::hstring{ ch.displayName }));
+            }
+            if (!profiles->empty())
+            {
+                profileCombo.SelectedIndex(0);
+            }
+            panel.Children().Append(profileCombo);
+
+            // Git repo selector (C:\source\*)
+            auto repoLabel = WUX::Controls::TextBlock();
+            repoLabel.Text(L"Repository (C:\\source\\):");
+            panel.Children().Append(repoLabel);
+
+            auto repoCombo = WUX::Controls::ComboBox();
+            repoCombo.HorizontalAlignment(WUX::HorizontalAlignment::Stretch);
+            int32_t defaultRepoIdx = 0;
+            const std::wstring targetRepo = (prefill && !prefill->repoName.empty())
+                                                ? toLowerSidebar(prefill->repoName)
+                                                : std::wstring{ L"smoofos" };
+            bool matchedTargetRepo = false;
+            for (size_t i = 0; i < repos->size(); ++i)
+            {
+                const auto& r = (*repos)[i];
+                std::wstring label = r.name + (r.hasAgentsMd ? L"  [AGENTS.md]" : L"");
+                repoCombo.Items().Append(winrt::box_value(winrt::hstring{ label }));
+                const auto lowerName = toLowerSidebar(r.name);
+                if (lowerName == targetRepo)
+                {
+                    defaultRepoIdx = gsl::narrow_cast<int32_t>(i);
+                    matchedTargetRepo = true;
+                }
+                else if (!matchedTargetRepo && lowerName == L"smoofos")
+                {
+                    defaultRepoIdx = gsl::narrow_cast<int32_t>(i);
+                }
+            }
+            if (!repos->empty())
+            {
+                repoCombo.SelectedIndex(defaultRepoIdx);
+            }
+            panel.Children().Append(repoCombo);
+
+            auto repoPathHint = WUX::Controls::TextBlock();
+            repoPathHint.FontSize(11);
+            repoPathHint.Opacity(0.65);
+            if (!repos->empty())
+            {
+                repoPathHint.Text(winrt::hstring{ (*repos)[static_cast<size_t>(defaultRepoIdx)].fullPath });
+            }
+            else
+            {
+                repoPathHint.Text(L"No git repositories found under C:\\source\\");
+            }
+            panel.Children().Append(repoPathHint);
+
+            // GitHub Issue #
+            auto issueLabel = WUX::Controls::TextBlock();
+            issueLabel.Text(L"GitHub Issue # (optional):");
+            panel.Children().Append(issueLabel);
+
+            auto issueBox = WUX::Controls::TextBox();
+            issueBox.PlaceholderText(L"e.g. 935 or #935");
+            panel.Children().Append(issueBox);
+
+            // Initial instructions
+            auto instrLabel = WUX::Controls::TextBlock();
+            instrLabel.Text(L"Initial Instructions (sent on launch):");
+            panel.Children().Append(instrLabel);
+
+            auto instrBox = WUX::Controls::TextBox();
+            instrBox.AcceptsReturn(true);
+            instrBox.TextWrapping(WUX::TextWrapping::Wrap);
+            instrBox.MinHeight(72);
+            instrBox.MaxHeight(140);
+            panel.Children().Append(instrBox);
+
+            // Optional Metadata row: [Title | Group / Swarm]
+            auto metaGrid = WUX::Controls::Grid();
+            WUX::Controls::ColumnDefinition cTitle, cGroup;
+            cTitle.Width(WUX::GridLengthHelper::FromValueAndType(1, WUX::GridUnitType::Star));
+            cGroup.Width(WUX::GridLengthHelper::FromValueAndType(1, WUX::GridUnitType::Star));
+            metaGrid.ColumnDefinitions().Append(cTitle);
+            metaGrid.ColumnDefinitions().Append(cGroup);
+
+            auto titleStack = WUX::Controls::StackPanel();
+            titleStack.Spacing(4);
+            titleStack.Margin(WUX::ThicknessHelper::FromLengths(0, 0, 6, 0));
+            auto titleLbl = WUX::Controls::TextBlock();
+            titleLbl.Text(L"Tab Title (optional):");
+            auto titleBox = WUX::Controls::TextBox();
+            titleStack.Children().Append(titleLbl);
+            titleStack.Children().Append(titleBox);
+            WUX::Controls::Grid::SetColumn(titleStack, 0);
+            metaGrid.Children().Append(titleStack);
+
+            auto groupStack = WUX::Controls::StackPanel();
+            groupStack.Spacing(4);
+            groupStack.Margin(WUX::ThicknessHelper::FromLengths(6, 0, 0, 0));
+            auto groupLbl = WUX::Controls::TextBlock();
+            groupLbl.Text(L"Group / Swarm (optional):");
+            auto groupCombo = WUX::Controls::ComboBox();
+            groupCombo.HorizontalAlignment(WUX::HorizontalAlignment::Stretch);
+            groupCombo.Items().Append(winrt::box_value(L"(None)"));
+            for (const auto& sw : *existingSwarms)
+            {
+                groupCombo.Items().Append(winrt::box_value(winrt::hstring{ sw }));
+            }
+            groupCombo.Items().Append(winrt::box_value(L"+ New swarm..."));
+            groupCombo.SelectedIndex(0);
+            auto groupBox = WUX::Controls::TextBox();
+            groupBox.PlaceholderText(L"e.g. Swarm A, Release 1.0");
+            groupBox.Visibility(WUX::Visibility::Collapsed);
+            groupStack.Children().Append(groupLbl);
+            groupStack.Children().Append(groupCombo);
+            groupStack.Children().Append(groupBox);
+            WUX::Controls::Grid::SetColumn(groupStack, 1);
+            metaGrid.Children().Append(groupStack);
+
+            panel.Children().Append(metaGrid);
+
+            auto yoloCheck = WUX::Controls::CheckBox();
+            yoloCheck.Content(winrt::box_value(L"Auto-approve / YOLO"));
+            yoloCheck.IsChecked(true);
+            panel.Children().Append(yoloCheck);
+
+            auto autoWorktreeCheck = WUX::Controls::CheckBox();
+            autoWorktreeCheck.Content(winrt::box_value(L"Create / reuse isolated git worktree (<repo>-wt\\issue-<N>)"));
+            autoWorktreeCheck.IsChecked(prefill && !prefill->issueNumber.empty());
+            panel.Children().Append(autoWorktreeCheck);
+
+            auto userToggledWt = std::make_shared<bool>(false);
+            autoWorktreeCheck.Click([userToggledWt](auto&&, auto&&) {
+                *userToggledWt = true;
+            });
+
+            auto userEditedInstructions = std::make_shared<bool>(false);
+            auto updatingInstructions = std::make_shared<bool>(false);
+
+            if (prefill)
+            {
+                if (!prefill->issueNumber.empty())
+                {
+                    issueBox.Text(winrt::hstring{ prefill->issueNumber });
+                }
+                if (!prefill->tabTitle.empty())
+                {
+                    titleBox.Text(winrt::hstring{ prefill->tabTitle });
+                }
+                if (!prefill->groupName.empty())
+                {
+                    const std::wstring trimmedGroup = AgentSessionEnumerator::detail::TrimW(prefill->groupName);
+                    if (!trimmedGroup.empty())
+                    {
+                        const auto trimmedLow = toLowerSidebar(trimmedGroup);
+                        int32_t matchIdx = -1;
+                        for (size_t i = 0; i < existingSwarms->size(); ++i)
                         {
-                            // Strip markdown heading prefix
-                            if (firstLine.size() > 2 && firstLine[0] == L'#')
+                            if (toLowerSidebar((*existingSwarms)[i]) == trimmedLow)
                             {
-                                auto start = firstLine.find_first_not_of(L"# ");
-                                if (start != std::wstring::npos)
-                                    info.summary = firstLine.substr(start);
+                                matchIdx = gsl::narrow_cast<int32_t>(i) + 1;
+                                break;
                             }
-                            else
-                            {
-                                info.summary = firstLine;
-                            }
+                        }
+                        if (matchIdx >= 1)
+                        {
+                            groupCombo.SelectedIndex(matchIdx);
+                        }
+                        else
+                        {
+                            groupCombo.SelectedIndex(newSwarmIdx);
+                            groupBox.Text(winrt::hstring{ trimmedGroup });
+                            groupBox.Visibility(WUX::Visibility::Visible);
                         }
                     }
                 }
-
-                // Get last modified time as a string
-                auto lastWrite = fs::last_write_time(entry.path());
-                auto sctp = std::chrono::time_point_cast<std::chrono::seconds>(
-                    std::chrono::clock_cast<std::chrono::system_clock>(lastWrite));
-                auto timeT = std::chrono::system_clock::to_time_t(sctp);
-                struct tm tmBuf{};
-                localtime_s(&tmBuf, &timeT);
-                wchar_t timeBuf[64];
-                wcsftime(timeBuf, 64, L"%Y-%m-%d %H:%M", &tmBuf);
-                info.updatedAt = timeBuf;
-
-                // Check for workspace cwd as a hint for repo
-                auto filesDir = entry.path() / L"files";
-                if (fs::exists(filesDir))
+                if (!prefill->initialPrompt.empty())
                 {
-                    info.repository = L"(has artifacts)";
+                    *updatingInstructions = true;
+                    instrBox.Text(winrt::hstring{ prefill->initialPrompt });
+                    *updatingInstructions = false;
+                    *userEditedInstructions = true;
                 }
-
-                if (info.summary.empty())
-                {
-                    info.summary = L"Session " + info.id.substr(0, 8);
-                }
-
-                info.agentName = L"Copilot CLI";
-                sessions.push_back(std::move(info));
             }
 
-            // Sort by most recently modified
-            std::sort(sessions.begin(), sessions.end(), [](const auto& a, const auto& b) {
-                return a.updatedAt > b.updatedAt;
-            });
-        }
-        CATCH_LOG();
+            auto syncDefaults = [repos, repoCombo, repoPathHint, issueBox, instrBox, titleBox, userEditedInstructions, updatingInstructions]() {
+                const int rIdx = repoCombo.SelectedIndex();
+                std::wstring repoName;
+                if (rIdx >= 0 && static_cast<size_t>(rIdx) < repos->size())
+                {
+                    const auto& r = (*repos)[static_cast<size_t>(rIdx)];
+                    repoName = r.name;
+                    repoPathHint.Text(winrt::hstring{ r.fullPath });
+                }
 
-        return sessions;
+                const auto issueNorm = std::wstring{ Tab::NormalizeIssueLabel(issueBox.Text()) };
+                std::wstring issueDigits = issueNorm;
+                if (!issueDigits.empty() && issueDigits.front() == L'#')
+                {
+                    issueDigits = issueDigits.substr(1);
+                }
+
+                std::wstring autoTitle = repoName;
+                if (!issueNorm.empty())
+                {
+                    if (!autoTitle.empty()) autoTitle += L" ";
+                    autoTitle += issueNorm;
+                }
+                titleBox.PlaceholderText(winrt::hstring{ autoTitle });
+
+                if (!*userEditedInstructions)
+                {
+                    *updatingInstructions = true;
+                    if (!issueDigits.empty())
+                    {
+                        instrBox.Text(winrt::hstring{
+                            L"Read AGENTS.md in this repository first, then pull GitHub issue #" + issueDigits +
+                            L" (using gh issue view " + issueDigits +
+                            L") and work on it following the method and rules defined in AGENTS.md." });
+                    }
+                    else
+                    {
+                        instrBox.Text(winrt::hstring{
+                            L"Read AGENTS.md in this repository first and wait for instructions, "
+                            L"following the workflow and rules defined in AGENTS.md." });
+                    }
+                    *updatingInstructions = false;
+                }
+            };
+
+            syncDefaults();
+
+            instrBox.TextChanged([userEditedInstructions, updatingInstructions](auto&&, auto&&) {
+                if (!*updatingInstructions)
+                {
+                    *userEditedInstructions = true;
+                }
+            });
+
+            repoCombo.SelectionChanged([syncDefaults](auto&&, auto&&) {
+                syncDefaults();
+            });
+
+            groupCombo.SelectionChanged([groupCombo, groupBox, newSwarmIdx](auto&&, auto&&) {
+                if (groupCombo.SelectedIndex() == newSwarmIdx)
+                {
+                    groupBox.Visibility(WUX::Visibility::Visible);
+                    groupBox.Focus(WUX::FocusState::Programmatic);
+                }
+                else
+                {
+                    groupBox.Visibility(WUX::Visibility::Collapsed);
+                }
+            });
+
+            issueBox.TextChanged([syncDefaults, issueBox, autoWorktreeCheck, userToggledWt](auto&&, auto&&) {
+                if (!*userToggledWt)
+                {
+                    const auto norm = Tab::NormalizeIssueLabel(issueBox.Text());
+                    autoWorktreeCheck.IsChecked(!norm.empty());
+                }
+                syncDefaults();
+            });
+
+            auto onLaunch = [weakThis, profiles, repos, existingSwarms, profileCombo, repoCombo, issueBox, instrBox, titleBox, groupCombo, groupBox, newSwarmIdx, yoloCheck, autoWorktreeCheck]() {
+                auto p = weakThis.get();
+                if (!p) return;
+
+                const int pIdx = profileCombo.SelectedIndex();
+                const int rIdx = repoCombo.SelectedIndex();
+                if (pIdx < 0 || static_cast<size_t>(pIdx) >= profiles->size() ||
+                    rIdx < 0 || static_cast<size_t>(rIdx) >= repos->size())
+                {
+                    return;
+                }
+
+                const auto choice = (*profiles)[static_cast<size_t>(pIdx)];
+                const auto repo = (*repos)[static_cast<size_t>(rIdx)];
+                const bool isYolo = yoloCheck.IsChecked() && yoloCheck.IsChecked().Value();
+                const bool wantWorktree = autoWorktreeCheck.IsChecked() && autoWorktreeCheck.IsChecked().Value();
+                const auto issueNorm = Tab::NormalizeIssueLabel(issueBox.Text());
+                const std::wstring instrText{ instrBox.Text() };
+                const int32_t gIdx = groupCombo.SelectedIndex();
+                std::wstring groupText;
+                if (gIdx == newSwarmIdx)
+                {
+                    groupText = AgentSessionEnumerator::detail::TrimW(std::wstring{ groupBox.Text() });
+                }
+                else if (gIdx >= 1 && static_cast<size_t>(gIdx - 1) < existingSwarms->size())
+                {
+                    groupText = (*existingSwarms)[static_cast<size_t>(gIdx - 1)];
+                }
+
+                std::wstring tabTitle{ titleBox.Text() };
+                if (tabTitle.empty())
+                {
+                    tabTitle = repo.name;
+                    if (!issueNorm.empty())
+                    {
+                        tabTitle += L" " + std::wstring{ issueNorm };
+                    }
+                }
+
+                auto finishLaunch = [weakThis, choice, repo, isYolo, issueNorm, instrText, groupText, tabTitle](const std::wstring& targetDir) {
+                    auto p2 = weakThis.get();
+                    if (!p2) return;
+
+                    NewTerminalArgs args;
+                    args.Profile(::Microsoft::Console::Utils::GuidToString(choice.profile.Guid()));
+                    args.StartingDirectory(winrt::hstring{ targetDir });
+                    args.TabTitle(winrt::hstring{ tabTitle });
+                    std::wstring preassignedSessionId;
+                    if (!choice.agentShort.empty())
+                    {
+                        const auto launchCmd = AgentSessionEnumerator::BuildNewAgentCommand(
+                            choice.agentShort, isYolo, instrText, &preassignedSessionId);
+                        if (!launchCmd.empty())
+                        {
+                            args.Commandline(winrt::hstring{ launchCmd });
+                        }
+                    }
+
+                    auto pane = p2->_MakePane(args);
+                    if (!pane)
+                    {
+                        return;
+                    }
+                    auto tab = p2->_CreateNewTabFromPane(pane);
+                    if (auto tabImpl = _GetTabImpl(tab))
+                    {
+                        tabImpl->SetManagedAgent(true);
+                        tabImpl->SetTabText(winrt::hstring{ tabTitle });
+                        tabImpl->SetTabMetadata(issueNorm,
+                                                winrt::hstring{ targetDir },
+                                                winrt::hstring{ choice.agentShort },
+                                                winrt::hstring{ groupText });
+                        tabImpl->SetBoundAgentSession(choice.agentShort, preassignedSessionId, isYolo);
+                        const auto gitInfo = AgentSessionEnumerator::ReadGitCheckoutInfo(targetDir);
+                        if (!gitInfo.repoSlug.empty() || !gitInfo.branch.empty() || gitInfo.isWorktree)
+                        {
+                            tabImpl->UpdateLiveTelemetry({}, gitInfo.branch, gitInfo.isWorktree, gitInfo.worktreeName, targetDir, gitInfo.repoSlug);
+                        }
+                        p2->_SaveManagedAgentsManifest();
+                    }
+                };
+
+                if (wantWorktree)
+                {
+                    auto dispatcher = p->Dispatcher();
+                    std::thread([dispatcher, repoFull = repo.fullPath, agent = choice.agentShort, issueStr = std::wstring{ issueNorm }, finishLaunch]() {
+                        std::wstring wtPath;
+                        std::wstring err;
+                        const bool ok = AgentSessionEnumerator::CreateOrReuseGitWorktree(repoFull, agent, issueStr, wtPath, err);
+                        dispatcher.RunAsync(CoreDispatcherPriority::Normal, [ok, wtPath, repoFull, finishLaunch]() {
+                            finishLaunch(ok && !wtPath.empty() ? wtPath : repoFull);
+                        });
+                    }).detach();
+                }
+                else
+                {
+                    finishLaunch(repo.fullPath);
+                }
+            };
+
+            WUX::Controls::Button primaryBtn{ nullptr };
+            const WUX::Controls::Control initialFocusControl = (prefill && !prefill->issueNumber.empty())
+                                                                   ? profileCombo.as<WUX::Controls::Control>()
+                                                                   : issueBox.as<WUX::Controls::Control>();
+            self->_ShowModalOverlay(L"Launch New Agent",
+                                    panel,
+                                    L"Launch",
+                                    onLaunch,
+                                    L"",
+                                    nullptr,
+                                    L"Cancel",
+                                    initialFocusControl,
+                                    &primaryBtn);
+            if (primaryBtn)
+            {
+                primaryBtn.IsEnabled(!profiles->empty() && !repos->empty());
+            }
+        });
     }
 
     void TerminalPage::_OnCopilotSessionPickerClick(const IInspectable& /*sender*/, const WUX::RoutedEventArgs& /*eventArgs*/)
     {
-        _ShowCopilotSessionPicker();
+        _ShowAgentSessionPicker();
     }
 
     void TerminalPage::_OnUpdateRestartClick(const IInspectable& /*sender*/, const WUX::RoutedEventArgs& /*eventArgs*/)
     {
-        // Spawn a detached PowerShell that waits for us to exit, copies the
-        // freshly-built binaries into the AppX layout, bumps the manifest
-        // version, re-registers, and relaunches. Copying the binaries is the
-        // important bit: a plain Add-AppxPackage -Register re-registers the
-        // STALE layout and silently keeps running old code. The script lives in
-        // the repo (tools\redeploy-dev.ps1) so this logic stays maintainable.
+        namespace fs = std::filesystem;
+        fs::path scriptPath;
+
+        // Walk up from the running exe directory to locate tools\redeploy-dev.ps1
+        wchar_t exeBuf[MAX_PATH] = {};
+        if (GetModuleFileNameW(nullptr, exeBuf, ARRAYSIZE(exeBuf)) > 0)
+        {
+            std::error_code ec;
+            fs::path dir = fs::path(exeBuf).parent_path();
+            for (int depth = 0; depth < 8 && !dir.empty(); ++depth)
+            {
+                const auto candidate = dir / L"tools" / L"redeploy-dev.ps1";
+                if (fs::exists(candidate, ec))
+                {
+                    scriptPath = candidate;
+                    break;
+                }
+                const auto parent = dir.parent_path();
+                if (parent == dir)
+                {
+                    break;
+                }
+                dir = parent;
+            }
+        }
+        if (scriptPath.empty())
+        {
+            scriptPath = L"C:\\source\\tabbedterminal\\tools\\redeploy-dev.ps1";
+        }
+
         std::wstring script =
             L"powershell.exe -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden "
-            L"-File \"C:\\source\\terminal\\tools\\redeploy-dev.ps1\"";
+            L"-File \"" + scriptPath.wstring() + L"\"";
 
         STARTUPINFOW si{};
         si.cb = sizeof(si);
@@ -6603,7 +11411,7 @@ namespace winrt::TerminalApp::implementation
         if (pi.hProcess) CloseHandle(pi.hProcess);
         if (pi.hThread) CloseHandle(pi.hThread);
 
-        // Now close this window - the detached process will copy, re-register and relaunch
+        // Close this window so the detached script can copy binaries, re-register, and relaunch.
         CloseWindowRequested.raise(*this, nullptr);
     }
 
@@ -6617,14 +11425,9 @@ namespace winrt::TerminalApp::implementation
             if (!page)
                 return;
 
-            auto dialog = WUX::Controls::ContentDialog();
-            dialog.Title(winrt::box_value(L"Open Web Tab"));
-            dialog.PrimaryButtonText(L"Open");
-            dialog.CloseButtonText(L"Cancel");
-            dialog.DefaultButton(WUX::Controls::ContentDialogButton::Primary);
-
             auto panel = WUX::Controls::StackPanel();
             panel.Spacing(8);
+            panel.MinWidth(380);
 
             auto urlLabel = WUX::Controls::TextBlock();
             urlLabel.Text(L"Enter URL:");
@@ -6635,9 +11438,7 @@ namespace winrt::TerminalApp::implementation
             urlInput.Text(L"http://");
             panel.Children().Append(urlInput);
 
-            dialog.Content(panel);
-
-            dialog.PrimaryButtonClick([weakThis, urlInput](auto&&, auto&&) {
+            auto openUrl = [weakThis, urlInput]() {
                 if (auto p = weakThis.get())
                 {
                     auto url = urlInput.Text();
@@ -6659,16 +11460,738 @@ namespace winrt::TerminalApp::implementation
                         }
                     }
                 }
+            };
+
+            urlInput.KeyDown([weakThis, openUrl](auto&&, const WUX::Input::KeyRoutedEventArgs& e) {
+                if (e.Key() == Windows::System::VirtualKey::Enter)
+                {
+                    openUrl();
+                    if (auto p = weakThis.get())
+                    {
+                        p->_CloseModalOverlay();
+                    }
+                    e.Handled(true);
+                }
             });
 
-            if (auto presenter{ page->_dialogPresenter.get() })
-            {
-                presenter.ShowDialog(dialog);
-            }
+            page->_ShowModalOverlay(L"Open Web Tab",
+                                    panel,
+                                    L"Open",
+                                    openUrl,
+                                    L"",
+                                    nullptr,
+                                    L"Cancel",
+                                    urlInput);
         });
     }
 
-    void TerminalPage::_ShowCopilotSessionPicker()
+    void TerminalPage::_OnChatGptButtonClick(const IInspectable& /*sender*/, const WUX::RoutedEventArgs& /*eventArgs*/)
+    {
+        _ShowChatGptPromptOverlay();
+    }
+
+    namespace
+    {
+        std::wstring trimWhitespaceSv(std::wstring_view s)
+        {
+            size_t start = 0;
+            while (start < s.size() && (s[start] == L' ' || s[start] == L'\t' || s[start] == L'\r' || s[start] == L'\n'))
+            {
+                ++start;
+            }
+            size_t end = s.size();
+            while (end > start && (s[end - 1] == L' ' || s[end - 1] == L'\t' || s[end - 1] == L'\r' || s[end - 1] == L'\n'))
+            {
+                --end;
+            }
+            return std::wstring{ s.substr(start, end - start) };
+        }
+
+        std::wstring urlEncodeUtf8(std::wstring_view text)
+        {
+            if (text.empty())
+            {
+                return {};
+            }
+            const int needed = WideCharToMultiByte(CP_UTF8, 0, text.data(), static_cast<int>(text.size()), nullptr, 0, nullptr, nullptr);
+            if (needed <= 0)
+            {
+                return {};
+            }
+            std::string utf8(static_cast<size_t>(needed), '\0');
+            WideCharToMultiByte(CP_UTF8, 0, text.data(), static_cast<int>(text.size()), utf8.data(), needed, nullptr, nullptr);
+
+            static constexpr wchar_t kHex[] = L"0123456789ABCDEF";
+            std::wstring out;
+            out.reserve(utf8.size() * 2);
+            for (const char ch : utf8)
+            {
+                const unsigned char b = static_cast<unsigned char>(ch);
+                const bool isUnreserved =
+                    (b >= 'A' && b <= 'Z') ||
+                    (b >= 'a' && b <= 'z') ||
+                    (b >= '0' && b <= '9') ||
+                    b == '-' || b == '_' || b == '.' || b == '~';
+                if (isUnreserved)
+                {
+                    out.push_back(static_cast<wchar_t>(b));
+                }
+                else
+                {
+                    out.push_back(L'%');
+                    out.push_back(kHex[(b >> 4) & 0xFu]);
+                    out.push_back(kHex[b & 0xFu]);
+                }
+            }
+            return out;
+        }
+
+        std::wstring formatOpenIssuesChatPrompt(const std::wstring& repo, const std::vector<GitHubCliHelper::GhItem>& issues)
+        {
+            std::wstring prompt = L"Here are the open GitHub issues in " + repo + L" (" +
+                                  std::to_wstring(issues.size()) + L" total):\n";
+            constexpr size_t kMaxPromptChars = 3200;
+            size_t included = 0;
+            for (const auto& iss : issues)
+            {
+                std::wstring line = L"- #" + std::to_wstring(iss.number) + L": " + iss.title;
+                if (!iss.labels.empty())
+                {
+                    line += L" [";
+                    for (size_t i = 0; i < iss.labels.size() && i < 3; ++i)
+                    {
+                        if (i > 0) line += L", ";
+                        line += iss.labels[i].name;
+                    }
+                    line += L"]";
+                }
+                line += L"\n";
+                if (prompt.size() + line.size() > kMaxPromptChars && included > 0)
+                {
+                    prompt += L"... and " + std::to_wstring(issues.size() - included) + L" more open issues.\n";
+                    break;
+                }
+                prompt += line;
+                ++included;
+            }
+            prompt += L"\nLet's prioritize, group, and plan how to tackle these open issues.";
+            return prompt;
+        }
+
+        std::wstring formatUnmergedPrsChatPrompt(const std::wstring& repo, const std::vector<GitHubCliHelper::GhItem>& prs)
+        {
+            std::wstring prompt = L"Here are the unmerged (open) GitHub pull requests in " + repo + L" (" +
+                                  std::to_wstring(prs.size()) + L" total):\n";
+            constexpr size_t kMaxPromptChars = 3200;
+            size_t included = 0;
+            for (const auto& pr : prs)
+            {
+                std::wstring line = L"- PR #" + std::to_wstring(pr.number);
+                if (pr.isDraft) line += L" [DRAFT]";
+                if (!pr.headRefName.empty()) line += L" (" + pr.headRefName + L")";
+                line += L": " + pr.title + L"\n";
+                if (prompt.size() + line.size() > kMaxPromptChars && included > 0)
+                {
+                    prompt += L"... and " + std::to_wstring(prs.size() - included) + L" more unmerged PRs.\n";
+                    break;
+                }
+                prompt += line;
+                ++included;
+            }
+            prompt += L"\nLet's review merge order, conflicts, and what needs attention first.";
+            return prompt;
+        }
+    }
+
+    void TerminalPage::_OpenExternalBrowser(const std::wstring& url) const
+    {
+        if (url.empty())
+        {
+            return;
+        }
+        const auto low = toLowerSidebar(url);
+        if (low.rfind(L"https://", 0) != 0 && low.rfind(L"http://", 0) != 0)
+        {
+            return;
+        }
+        ShellExecuteW(nullptr, L"open", url.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+    }
+
+    std::wstring TerminalPage::_BuildChatGptUrl(std::wstring_view prompt) const
+    {
+        const std::wstring trimmed = trimWhitespaceSv(prompt);
+        return trimmed.empty()
+                   ? std::wstring{ L"https://chatgpt.com/" }
+                   : (L"https://chatgpt.com/?q=" + urlEncodeUtf8(trimmed));
+    }
+
+    namespace
+    {
+        std::filesystem::path getChatGptTemplatesConfigPath()
+        {
+            try
+            {
+                const auto localFolder = Windows::Storage::ApplicationData::Current().LocalFolder().Path();
+                return std::filesystem::path{ std::wstring_view{ localFolder } } / L"chatgpt-templates.cfg";
+            }
+            catch (...)
+            {
+                wchar_t* localAppData = nullptr;
+                size_t len = 0;
+                if (_wdupenv_s(&localAppData, &len, L"LOCALAPPDATA") == 0 && localAppData)
+                {
+                    std::filesystem::path p = std::filesystem::path(localAppData) / L"TabbedTerminal" / L"chatgpt-templates.cfg";
+                    std::free(localAppData);
+                    return p;
+                }
+                return {};
+            }
+        }
+
+        std::wstring escapeTemplateValue(std::wstring_view s)
+        {
+            std::wstring out;
+            out.reserve(s.size() + 8);
+            for (const wchar_t ch : s)
+            {
+                if (ch == L'\\') out += L"\\\\";
+                else if (ch == L'\n') out += L"\\n";
+                else if (ch == L'\r') continue;
+                else out.push_back(ch);
+            }
+            return out;
+        }
+
+        std::wstring unescapeTemplateValue(std::wstring_view s)
+        {
+            std::wstring out;
+            out.reserve(s.size());
+            for (size_t i = 0; i < s.size(); ++i)
+            {
+                if (s[i] == L'\\' && i + 1 < s.size())
+                {
+                    const wchar_t next = s[i + 1];
+                    if (next == L'n') { out.push_back(L'\n'); ++i; continue; }
+                    if (next == L'\\') { out.push_back(L'\\'); ++i; continue; }
+                }
+                out.push_back(s[i]);
+            }
+            return out;
+        }
+
+        std::wstring applyTemplateToken(std::wstring tmpl, std::wstring_view key, std::wstring_view val)
+        {
+            size_t pos = 0;
+            while ((pos = tmpl.find(key, pos)) != std::wstring::npos)
+            {
+                tmpl.replace(pos, key.size(), val);
+                pos += val.size();
+            }
+            return tmpl;
+        }
+    }
+
+    void TerminalPage::_EnsureChatGptTemplatesLoaded()
+    {
+        if (_chatGptTemplatesLoaded)
+        {
+            return;
+        }
+        _chatGptTemplatesLoaded = true;
+        _chatGptTemplates.issueTemplate =
+            L"Let's discuss GitHub issue #{number} in {repo}: \"{title}\"\nLabels: {labels}\nURL: {url}\n\nHelp me analyze the requirements, edge cases, and implementation plan.";
+        _chatGptTemplates.prTemplate =
+            L"Let's review and discuss GitHub PR #{number} in {repo}: \"{title}\"\nBranch: {branch}{draft}\nLabels: {labels}\nURL: {url}\n\nHelp me review the design, risks, and merge readiness.";
+        _chatGptTemplates.openIssuesTemplate =
+            L"Here are the open GitHub issues in {repo} ({count} total):\n{list}\nLet's prioritize, group, and plan how to tackle these open issues.";
+        _chatGptTemplates.unmergedPrsTemplate =
+            L"Here are the unmerged (open) GitHub pull requests in {repo} ({count} total):\n{list}\nLet's review merge order, conflicts, and what needs attention first.";
+
+        try
+        {
+            const auto path = getChatGptTemplatesConfigPath();
+            if (path.empty() || !std::filesystem::exists(path))
+            {
+                return;
+            }
+            std::wifstream in(path);
+            if (!in.is_open())
+            {
+                return;
+            }
+            std::wstring line;
+            while (std::getline(in, line))
+            {
+                if (!line.empty() && line.back() == L'\r') line.pop_back();
+                const auto eq = line.find(L'=');
+                if (eq == std::wstring::npos) continue;
+                const auto k = line.substr(0, eq);
+                const auto v = unescapeTemplateValue(line.substr(eq + 1));
+                if (k == L"issue" && !v.empty()) _chatGptTemplates.issueTemplate = v;
+                else if (k == L"pr" && !v.empty()) _chatGptTemplates.prTemplate = v;
+                else if (k == L"openIssues" && !v.empty()) _chatGptTemplates.openIssuesTemplate = v;
+                else if (k == L"unmergedPrs" && !v.empty()) _chatGptTemplates.unmergedPrsTemplate = v;
+            }
+        }
+        catch (...) {}
+    }
+
+    void TerminalPage::_SaveChatGptTemplates() const
+    {
+        try
+        {
+            const auto path = getChatGptTemplatesConfigPath();
+            if (path.empty()) return;
+            std::error_code ec;
+            std::filesystem::create_directories(path.parent_path(), ec);
+            std::wofstream out(path, std::ios::trunc);
+            if (!out.is_open()) return;
+            out << L"issue=" << escapeTemplateValue(_chatGptTemplates.issueTemplate) << L"\n";
+            out << L"pr=" << escapeTemplateValue(_chatGptTemplates.prTemplate) << L"\n";
+            out << L"openIssues=" << escapeTemplateValue(_chatGptTemplates.openIssuesTemplate) << L"\n";
+            out << L"unmergedPrs=" << escapeTemplateValue(_chatGptTemplates.unmergedPrsTemplate) << L"\n";
+        }
+        catch (...) {}
+    }
+
+    void TerminalPage::_ShowChatGptTemplatesOverlay()
+    {
+        _EnsureChatGptTemplatesLoaded();
+        auto weakThis = get_weak();
+
+        Dispatcher().RunAsync(CoreDispatcherPriority::Normal, [weakThis]() {
+            auto page = weakThis.get();
+            if (!page) return;
+
+            auto panel = WUX::Controls::StackPanel();
+            panel.Spacing(8);
+            panel.MinWidth(560);
+
+            auto hint = WUX::Controls::TextBlock();
+            hint.Text(L"Placeholders: {repo}, {number}, {title}, {branch}, {draft}, {labels}, {url}, {count}, {list}");
+            hint.FontSize(11);
+            hint.Opacity(0.75);
+            hint.TextWrapping(WUX::TextWrapping::Wrap);
+            panel.Children().Append(hint);
+
+            auto addBox = [&panel](const wchar_t* label, const std::wstring& value) {
+                auto lbl = WUX::Controls::TextBlock();
+                lbl.Text(label);
+                lbl.FontSize(11.5);
+                lbl.FontWeight(Windows::UI::Text::FontWeights::SemiBold());
+                panel.Children().Append(lbl);
+
+                auto tb = WUX::Controls::TextBox();
+                tb.AcceptsReturn(true);
+                tb.TextWrapping(WUX::TextWrapping::Wrap);
+                tb.MinHeight(68);
+                tb.MaxHeight(120);
+                tb.Text(winrt::hstring{ value });
+                panel.Children().Append(tb);
+                return tb;
+            };
+
+            auto issueTb = addBox(L"Single Issue Template:", page->_chatGptTemplates.issueTemplate);
+            auto prTb = addBox(L"Single PR Template:", page->_chatGptTemplates.prTemplate);
+            auto openIssuesTb = addBox(L"All Open Issues Template:", page->_chatGptTemplates.openIssuesTemplate);
+            auto unmergedPrsTb = addBox(L"Unmerged PRs Template:", page->_chatGptTemplates.unmergedPrsTemplate);
+
+            auto onSave = [weakThis, issueTb, prTb, openIssuesTb, unmergedPrsTb]() {
+                if (auto p = weakThis.get())
+                {
+                    if (!issueTb.Text().empty()) p->_chatGptTemplates.issueTemplate = std::wstring{ issueTb.Text() };
+                    if (!prTb.Text().empty()) p->_chatGptTemplates.prTemplate = std::wstring{ prTb.Text() };
+                    if (!openIssuesTb.Text().empty()) p->_chatGptTemplates.openIssuesTemplate = std::wstring{ openIssuesTb.Text() };
+                    if (!unmergedPrsTb.Text().empty()) p->_chatGptTemplates.unmergedPrsTemplate = std::wstring{ unmergedPrsTb.Text() };
+                    p->_SaveChatGptTemplates();
+                }
+            };
+
+            auto onReset = [weakThis]() {
+                if (auto p = weakThis.get())
+                {
+                    p->_chatGptTemplatesLoaded = false;
+                    p->_EnsureChatGptTemplatesLoaded();
+                    p->_SaveChatGptTemplates();
+                }
+            };
+
+            page->_ShowModalOverlay(L"Configure ChatGPT Prompt Templates",
+                                    panel,
+                                    L"Save",
+                                    onSave,
+                                    L"Reset Defaults",
+                                    onReset,
+                                    L"Cancel",
+                                    issueTb);
+        });
+    }
+
+    void TerminalPage::_OpenChatGptTab(std::wstring_view prompt, std::wstring_view titleOverride)
+    {
+        const std::wstring trimmed = trimWhitespaceSv(prompt);
+        const std::wstring url = _BuildChatGptUrl(trimmed);
+
+        std::wstring tabTitle;
+        if (!titleOverride.empty())
+        {
+            tabTitle = std::wstring{ titleOverride };
+        }
+        else if (!trimmed.empty())
+        {
+            std::wstring firstLine = trimmed;
+            const auto nl = firstLine.find_first_of(L"\r\n");
+            if (nl != std::wstring::npos)
+            {
+                firstLine = firstLine.substr(0, nl);
+            }
+            if (firstLine.size() > 28)
+            {
+                firstLine = firstLine.substr(0, 28) + L"...";
+            }
+            tabTitle = L"ChatGPT: " + firstLine;
+        }
+        else
+        {
+            tabTitle = L"ChatGPT";
+        }
+
+        auto tab = _CreateWebViewTab(winrt::hstring{ url }, winrt::hstring{ tabTitle });
+        if (tab)
+        {
+            if (auto tabImpl = _GetTabImpl(tab))
+            {
+                tabImpl->SetTabText(winrt::hstring{ tabTitle });
+                tabImpl->SetTabMetadata(L"", L"", L"Web", L"");
+                tabImpl->SetRuntimeTabColor(Windows::UI::ColorHelper::FromArgb(255, 16, 163, 127));
+            }
+        }
+    }
+
+    void TerminalPage::_ShowChatGptPromptOverlay(std::wstring_view initialPrompt, std::wstring_view titleHint)
+    {
+        auto weakThis = get_weak();
+        const std::wstring promptCopy{ initialPrompt };
+        const std::wstring titleHintCopy{ titleHint };
+
+        Dispatcher().RunAsync(CoreDispatcherPriority::Normal, [weakThis, promptCopy, titleHintCopy]() {
+            auto page = weakThis.get();
+            if (!page)
+            {
+                return;
+            }
+
+            auto panel = WUX::Controls::StackPanel();
+            panel.Spacing(8);
+            panel.MinWidth(520);
+
+            auto topBar = WUX::Controls::StackPanel();
+            topBar.Orientation(WUX::Controls::Orientation::Horizontal);
+            topBar.Spacing(6);
+            auto tmplBtn = WUX::Controls::Button();
+            tmplBtn.Content(winrt::box_value(L"Templates..."));
+            tmplBtn.Padding(WUX::ThicknessHelper::FromLengths(8, 3, 8, 3));
+            tmplBtn.FontSize(11);
+            tmplBtn.Click([weakThis](auto&&, auto&&) {
+                if (auto p = weakThis.get())
+                {
+                    p->Dispatcher().RunAsync(CoreDispatcherPriority::Normal, [weakThis]() {
+                        if (auto p2 = weakThis.get()) p2->_ShowChatGptTemplatesOverlay();
+                    });
+                }
+            });
+            topBar.Children().Append(tmplBtn);
+
+            auto blankExtBtn = WUX::Controls::Button();
+            blankExtBtn.Content(winrt::box_value(L"Open Blank (Browser)"));
+            blankExtBtn.Padding(WUX::ThicknessHelper::FromLengths(8, 3, 8, 3));
+            blankExtBtn.FontSize(11);
+            blankExtBtn.Click([weakThis](auto&&, auto&&) {
+                if (auto p = weakThis.get())
+                {
+                    p->_OpenExternalBrowser(L"https://chatgpt.com/");
+                    p->_CloseModalOverlay();
+                }
+            });
+            topBar.Children().Append(blankExtBtn);
+            panel.Children().Append(topBar);
+
+            auto label = WUX::Controls::TextBlock();
+            label.Text(L"Prompt (uses https://chatgpt.com/?q=...):");
+            label.TextWrapping(WUX::TextWrapping::Wrap);
+            panel.Children().Append(label);
+
+            auto promptBox = WUX::Controls::TextBox();
+            promptBox.AcceptsReturn(true);
+            promptBox.TextWrapping(WUX::TextWrapping::Wrap);
+            promptBox.MinHeight(120);
+            promptBox.MaxHeight(280);
+            promptBox.PlaceholderText(L"Ask ChatGPT anything... (Ctrl+Enter to open in tab)");
+            promptBox.Text(winrt::hstring{ promptCopy });
+            panel.Children().Append(promptBox);
+
+            auto sendPrompt = [weakThis, promptBox, titleHintCopy]() {
+                if (auto p = weakThis.get())
+                {
+                    p->_OpenChatGptTab(promptBox.Text(), titleHintCopy);
+                }
+            };
+
+            auto sendBrowser = [weakThis, promptBox]() {
+                if (auto p = weakThis.get())
+                {
+                    p->_OpenExternalBrowser(p->_BuildChatGptUrl(promptBox.Text()));
+                }
+            };
+
+            promptBox.KeyDown([weakThis, sendPrompt](auto&&, const WUX::Input::KeyRoutedEventArgs& e) {
+                if (e.Key() == Windows::System::VirtualKey::Enter && (GetKeyState(VK_CONTROL) < 0))
+                {
+                    sendPrompt();
+                    if (auto p = weakThis.get())
+                    {
+                        p->_CloseModalOverlay();
+                    }
+                    e.Handled(true);
+                }
+            });
+
+            page->_ShowModalOverlay(L"Ask ChatGPT",
+                                    panel,
+                                    L"Open in Tab",
+                                    sendPrompt,
+                                    L"Open in Browser",
+                                    sendBrowser,
+                                    L"Cancel",
+                                    promptBox);
+        });
+    }
+
+    void TerminalPage::_ChatAboutGitHubItem(const GitHubCliHelper::GhItem& item)
+    {
+        _EnsureChatGptTemplatesLoaded();
+        const std::wstring repo = _ghSelectedRepo.empty() ? L"WillEastbury/SmoofOS" : _ghSelectedRepo;
+        const std::wstring numStr = std::to_wstring(item.number);
+
+        std::wstring labelsJoined;
+        for (size_t i = 0; i < item.labels.size(); ++i)
+        {
+            if (i > 0) labelsJoined += L", ";
+            labelsJoined += item.labels[i].name;
+        }
+        const std::wstring url = item.url.empty()
+                                     ? (L"https://github.com/" + repo + (item.isPr ? L"/pull/" : L"/issues/") + numStr)
+                                     : item.url;
+
+        std::wstring prompt = item.isPr ? _chatGptTemplates.prTemplate : _chatGptTemplates.issueTemplate;
+        prompt = applyTemplateToken(std::move(prompt), L"{repo}", repo);
+        prompt = applyTemplateToken(std::move(prompt), L"{number}", numStr);
+        prompt = applyTemplateToken(std::move(prompt), L"{title}", item.title);
+        prompt = applyTemplateToken(std::move(prompt), L"{branch}", item.headRefName);
+        prompt = applyTemplateToken(std::move(prompt), L"{draft}", item.isDraft ? L" (Draft)" : L"");
+        prompt = applyTemplateToken(std::move(prompt), L"{labels}", labelsJoined.empty() ? L"none" : labelsJoined);
+        prompt = applyTemplateToken(std::move(prompt), L"{url}", url);
+
+        const std::wstring titleHint = (item.isPr ? L"ChatGPT: PR#" : L"ChatGPT: #") + numStr;
+        _ShowChatGptPromptOverlay(prompt, titleHint);
+    }
+
+    void TerminalPage::_ChatAboutAllOpenIssues()
+    {
+        _EnsureChatGptTemplatesLoaded();
+        const std::wstring repo = _ghSelectedRepo.empty() ? L"WillEastbury/SmoofOS" : _ghSelectedRepo;
+        std::vector<GitHubCliHelper::GhItem> openIssues;
+        for (const auto& iss : _ghIssues)
+        {
+            if (toLowerSidebar(iss.state) == L"open")
+            {
+                openIssues.push_back(iss);
+            }
+        }
+
+        auto applyIssuesTmpl = [this, &repo](const std::vector<GitHubCliHelper::GhItem>& list) {
+            std::wstring lines;
+            constexpr size_t kMaxListChars = 2900;
+            size_t included = 0;
+            for (const auto& iss : list)
+            {
+                std::wstring line = L"- #" + std::to_wstring(iss.number) + L": " + iss.title + L"\n";
+                if (lines.size() + line.size() > kMaxListChars && included > 0)
+                {
+                    lines += L"... and " + std::to_wstring(list.size() - included) + L" more open issues.\n";
+                    break;
+                }
+                lines += line;
+                ++included;
+            }
+            std::wstring prompt = _chatGptTemplates.openIssuesTemplate;
+            prompt = applyTemplateToken(std::move(prompt), L"{repo}", repo);
+            prompt = applyTemplateToken(std::move(prompt), L"{count}", std::to_wstring(list.size()));
+            prompt = applyTemplateToken(std::move(prompt), L"{list}", lines);
+            return prompt;
+        };
+
+        if (!openIssues.empty())
+        {
+            _ShowChatGptPromptOverlay(applyIssuesTmpl(openIssues), L"ChatGPT: Open Issues");
+            return;
+        }
+
+        auto weakThis = get_weak();
+        auto dispatcher = Dispatcher();
+        if (auto ring = this->GitHubLoadingRing())
+        {
+            ring.IsActive(true);
+            ring.Visibility(WUX::Visibility::Visible);
+        }
+        if (auto status = this->GitHubStatusText())
+        {
+            status.Text(winrt::hstring{ L"Fetching open issues for ChatGPT..." });
+        }
+
+        std::thread([weakThis, dispatcher, repo]() {
+            std::vector<GitHubCliHelper::GhItem> fetched;
+            std::wstring err;
+            const bool ok = GitHubCliHelper::ListIssues(repo, L"open", 50, fetched, err);
+            dispatcher.RunAsync(CoreDispatcherPriority::Normal, [weakThis, repo, ok, fetched = std::move(fetched), err = std::move(err)]() mutable {
+                auto p = weakThis.get();
+                if (!p) return;
+                if (auto ring = p->GitHubLoadingRing())
+                {
+                    ring.IsActive(false);
+                    ring.Visibility(WUX::Visibility::Collapsed);
+                }
+                if (!ok)
+                {
+                    if (auto status = p->GitHubStatusText())
+                    {
+                        status.Text(winrt::hstring{ L"Error: " + err });
+                    }
+                    p->_ShowChatGptPromptOverlay(L"Let's discuss open issues in " + repo + L" (failed to fetch list via gh: " + err + L").",
+                                                 L"ChatGPT: Open Issues");
+                    return;
+                }
+                p->_ShowChatGptPromptOverlay(formatOpenIssuesChatPrompt(repo, fetched), L"ChatGPT: Open Issues");
+            });
+        }).detach();
+    }
+
+    void TerminalPage::_ChatAboutUnmergedPrs()
+    {
+        _EnsureChatGptTemplatesLoaded();
+        const std::wstring repo = _ghSelectedRepo.empty() ? L"WillEastbury/SmoofOS" : _ghSelectedRepo;
+        std::vector<GitHubCliHelper::GhItem> openPrs;
+        for (const auto& pr : _ghPrs)
+        {
+            if (toLowerSidebar(pr.state) == L"open")
+            {
+                openPrs.push_back(pr);
+            }
+        }
+
+        auto applyPrsTmpl = [this, &repo](const std::vector<GitHubCliHelper::GhItem>& list) {
+            std::wstring lines;
+            constexpr size_t kMaxListChars = 2900;
+            size_t included = 0;
+            for (const auto& pr : list)
+            {
+                std::wstring line = L"- PR #" + std::to_wstring(pr.number);
+                if (pr.isDraft) line += L" [DRAFT]";
+                if (!pr.headRefName.empty()) line += L" (" + pr.headRefName + L")";
+                line += L": " + pr.title + L"\n";
+                if (lines.size() + line.size() > kMaxListChars && included > 0)
+                {
+                    lines += L"... and " + std::to_wstring(list.size() - included) + L" more unmerged PRs.\n";
+                    break;
+                }
+                lines += line;
+                ++included;
+            }
+            std::wstring prompt = _chatGptTemplates.unmergedPrsTemplate;
+            prompt = applyTemplateToken(std::move(prompt), L"{repo}", repo);
+            prompt = applyTemplateToken(std::move(prompt), L"{count}", std::to_wstring(list.size()));
+            prompt = applyTemplateToken(std::move(prompt), L"{list}", lines);
+            return prompt;
+        };
+
+        if (!openPrs.empty())
+        {
+            _ShowChatGptPromptOverlay(applyPrsTmpl(openPrs), L"ChatGPT: Unmerged PRs");
+            return;
+        }
+
+        auto weakThis = get_weak();
+        auto dispatcher = Dispatcher();
+        if (auto ring = this->GitHubLoadingRing())
+        {
+            ring.IsActive(true);
+            ring.Visibility(WUX::Visibility::Visible);
+        }
+        if (auto status = this->GitHubStatusText())
+        {
+            status.Text(winrt::hstring{ L"Fetching unmerged PRs for ChatGPT..." });
+        }
+
+        std::thread([weakThis, dispatcher, repo]() {
+            std::vector<GitHubCliHelper::GhItem> fetched;
+            std::wstring err;
+            const bool ok = GitHubCliHelper::ListPullRequests(repo, L"open", 50, fetched, err);
+            dispatcher.RunAsync(CoreDispatcherPriority::Normal, [weakThis, repo, ok, fetched = std::move(fetched), err = std::move(err)]() mutable {
+                auto p = weakThis.get();
+                if (!p) return;
+                if (auto ring = p->GitHubLoadingRing())
+                {
+                    ring.IsActive(false);
+                    ring.Visibility(WUX::Visibility::Collapsed);
+                }
+                if (!ok)
+                {
+                    if (auto status = p->GitHubStatusText())
+                    {
+                        status.Text(winrt::hstring{ L"Error: " + err });
+                    }
+                    p->_ShowChatGptPromptOverlay(L"Let's discuss unmerged PRs in " + repo + L" (failed to fetch list via gh: " + err + L").",
+                                                 L"ChatGPT: Unmerged PRs");
+                    return;
+                }
+                p->_ShowChatGptPromptOverlay(formatUnmergedPrsChatPrompt(repo, fetched), L"ChatGPT: Unmerged PRs");
+            });
+        }).detach();
+    }
+
+    void TerminalPage::_LaunchAgentSession(const AgentSessionEnumerator::AgentSessionInfo& session, bool yolo)
+    {
+        NewTerminalArgs args;
+        args.Commandline(winrt::hstring{ session.BuildLaunchCommand(yolo) });
+        if (!session.workingDir.empty())
+        {
+            std::error_code ec;
+            if (std::filesystem::exists(session.workingDir, ec))
+            {
+                args.StartingDirectory(winrt::hstring{ session.workingDir });
+            }
+        }
+        args.TabTitle(winrt::hstring{ session.title });
+
+        auto pane = _MakePane(args);
+        if (!pane)
+        {
+            return;
+        }
+        auto tab = _CreateNewTabFromPane(pane);
+        if (auto tabImpl = _GetTabImpl(tab))
+        {
+            tabImpl->SetManagedAgent(true);
+            tabImpl->SetTabText(winrt::hstring{ session.title });
+            tabImpl->SetTabMetadata(winrt::hstring{ session.issueHint },
+                                    winrt::hstring{ session.workingDir },
+                                    winrt::hstring{ session.agentShort });
+            tabImpl->SetBoundAgentSession(session.agentShort, session.id, yolo);
+            _SaveManagedAgentsManifest();
+        }
+    }
+
+    void TerminalPage::_ShowAgentSessionPicker()
     {
         auto weakThis = get_weak();
 
@@ -6677,42 +12200,2991 @@ namespace winrt::TerminalApp::implementation
             if (!self)
                 return;
 
-            auto sessions = self->_EnumerateCopilotSessions();
+            auto rootPanel = WUX::Controls::StackPanel();
+            rootPanel.Spacing(8);
+            rootPanel.MinWidth(560);
 
-            auto items = winrt::single_threaded_observable_vector<IInspectable>();
-            for (const auto& s : sessions)
+            // Top filter bar: [Agent ComboBox | Search TextBox | YOLO CheckBox]
+            auto filterGrid = WUX::Controls::Grid();
+            WUX::Controls::ColumnDefinition agentCol;
+            agentCol.Width(WUX::GridLengthHelper::Auto());
+            WUX::Controls::ColumnDefinition searchCol;
+            searchCol.Width(WUX::GridLengthHelper::FromValueAndType(1, WUX::GridUnitType::Star));
+            WUX::Controls::ColumnDefinition yoloCol;
+            yoloCol.Width(WUX::GridLengthHelper::Auto());
+            filterGrid.ColumnDefinitions().Append(agentCol);
+            filterGrid.ColumnDefinitions().Append(searchCol);
+            filterGrid.ColumnDefinitions().Append(yoloCol);
+
+            auto agentCombo = WUX::Controls::ComboBox();
+            agentCombo.MinWidth(130);
+            agentCombo.Margin(WUX::ThicknessHelper::FromLengths(0, 0, 8, 0));
+            agentCombo.Items().Append(winrt::box_value(L"All Agents"));
+            agentCombo.Items().Append(winrt::box_value(L"Grok"));
+            agentCombo.Items().Append(winrt::box_value(L"Antigravity"));
+            agentCombo.Items().Append(winrt::box_value(L"OpenCode"));
+            agentCombo.Items().Append(winrt::box_value(L"Codex"));
+            agentCombo.Items().Append(winrt::box_value(L"Copilot"));
+            agentCombo.Items().Append(winrt::box_value(L"Claude"));
+            agentCombo.SelectedIndex(0);
+            WUX::Controls::Grid::SetColumn(agentCombo, 0);
+            filterGrid.Children().Append(agentCombo);
+
+            auto searchBox = WUX::Controls::TextBox();
+            searchBox.PlaceholderText(L"Filter by title, folder, issue...");
+            searchBox.Margin(WUX::ThicknessHelper::FromLengths(0, 0, 8, 0));
+            WUX::Controls::Grid::SetColumn(searchBox, 1);
+            filterGrid.Children().Append(searchBox);
+
+            auto yoloCheck = WUX::Controls::CheckBox();
+            yoloCheck.Content(winrt::box_value(L"Auto-approve / YOLO"));
+            yoloCheck.IsChecked(true);
+            yoloCheck.VerticalAlignment(WUX::VerticalAlignment::Center);
+            WUX::Controls::Grid::SetColumn(yoloCheck, 2);
+            filterGrid.Children().Append(yoloCheck);
+
+            rootPanel.Children().Append(filterGrid);
+
+            // Loading status
+            auto loadingPanel = WUX::Controls::StackPanel();
+            loadingPanel.Orientation(WUX::Controls::Orientation::Horizontal);
+            loadingPanel.Spacing(8);
+            auto loadingRing = Microsoft::UI::Xaml::Controls::ProgressRing();
+            loadingRing.Width(16);
+            loadingRing.Height(16);
+            loadingRing.IsActive(true);
+            auto loadingText = WUX::Controls::TextBlock();
+            loadingText.Text(L"Scanning sessions (Grok, Antigravity, OpenCode, Codex, Copilot)...");
+            loadingText.VerticalAlignment(WUX::VerticalAlignment::Center);
+            loadingPanel.Children().Append(loadingRing);
+            loadingPanel.Children().Append(loadingText);
+            rootPanel.Children().Append(loadingPanel);
+
+            auto emptyText = WUX::Controls::TextBlock();
+            emptyText.Text(L"No matching sessions found.");
+            emptyText.Opacity(0.7);
+            emptyText.Visibility(WUX::Visibility::Collapsed);
+            rootPanel.Children().Append(emptyText);
+
+            auto listView = WUX::Controls::ListView();
+            listView.MaxHeight(360);
+            listView.SelectionMode(WUX::Controls::ListViewSelectionMode::Single);
+            rootPanel.Children().Append(listView);
+
+            auto allSessions = std::make_shared<std::vector<AgentSessionEnumerator::AgentSessionInfo>>();
+            auto filteredSessions = std::make_shared<std::vector<AgentSessionEnumerator::AgentSessionInfo>>();
+            auto primaryBtnHolder = std::make_shared<WUX::Controls::Button>(nullptr);
+
+            auto rebuildList = [allSessions, filteredSessions, agentCombo, searchBox, listView, emptyText, primaryBtnHolder]() {
+                const int agentIdx = agentCombo.SelectedIndex();
+                std::wstring query{ searchBox.Text() };
+                std::transform(query.begin(), query.end(), query.begin(), [](wchar_t c) {
+                    return static_cast<wchar_t>(std::towlower(c));
+                });
+
+                filteredSessions->clear();
+                auto items = listView.Items();
+                items.Clear();
+
+                for (const auto& s : *allSessions)
+                {
+                    if (agentIdx > 0 && static_cast<int>(s.agent) != (agentIdx - 1))
+                    {
+                        continue;
+                    }
+                    if (!query.empty())
+                    {
+                        auto containsCI = [&query](const std::wstring& hay) {
+                            std::wstring lower = hay;
+                            std::transform(lower.begin(), lower.end(), lower.begin(), [](wchar_t c) {
+                                return static_cast<wchar_t>(std::towlower(c));
+                            });
+                            return lower.find(query) != std::wstring::npos;
+                        };
+                        if (!containsCI(s.title) && !containsCI(s.workingDir) && !containsCI(s.repoOrFolder) &&
+                            !containsCI(s.issueHint) && !containsCI(s.agentLabel) && !containsCI(s.agentShort))
+                        {
+                            continue;
+                        }
+                    }
+
+                    filteredSessions->push_back(s);
+
+                    // 2-line row: Line 1 = [AgentBadge] Title, Line 2 = Folder | Issue | Timestamp
+                    auto stack = WUX::Controls::StackPanel();
+                    stack.Spacing(2);
+                    stack.Padding(WUX::ThicknessHelper::FromLengths(2, 4, 2, 4));
+
+                    auto line1 = WUX::Controls::Grid();
+                    WUX::Controls::ColumnDefinition c1;
+                    c1.Width(WUX::GridLengthHelper::Auto());
+                    WUX::Controls::ColumnDefinition c2;
+                    c2.Width(WUX::GridLengthHelper::FromValueAndType(1, WUX::GridUnitType::Star));
+                    line1.ColumnDefinitions().Append(c1);
+                    line1.ColumnDefinitions().Append(c2);
+
+                    auto badge = WUX::Controls::Border();
+                    badge.CornerRadius(WUX::CornerRadiusHelper::FromUniformRadius(3));
+                    badge.Padding(WUX::ThicknessHelper::FromLengths(5, 0, 5, 1));
+                    badge.Margin(WUX::ThicknessHelper::FromLengths(0, 0, 6, 0));
+                    badge.Background(WUX::Media::SolidColorBrush{ Windows::UI::ColorHelper::FromArgb(50, 100, 180, 255) });
+                    badge.VerticalAlignment(WUX::VerticalAlignment::Center);
+                    auto badgeText = WUX::Controls::TextBlock();
+                    badgeText.Text(winrt::hstring{ s.agentLabel });
+                    badgeText.FontSize(10.5);
+                    badgeText.FontWeight(Windows::UI::Text::FontWeights::SemiBold());
+                    badge.Child(badgeText);
+                    WUX::Controls::Grid::SetColumn(badge, 0);
+                    line1.Children().Append(badge);
+
+                    auto tText = WUX::Controls::TextBlock();
+                    tText.Text(winrt::hstring{ s.title });
+                    tText.FontWeight(Windows::UI::Text::FontWeights::SemiBold());
+                    tText.TextTrimming(WUX::TextTrimming::CharacterEllipsis);
+                    tText.MaxLines(1);
+                    WUX::Controls::Grid::SetColumn(tText, 1);
+                    line1.Children().Append(tText);
+
+                    auto line2 = WUX::Controls::StackPanel();
+                    line2.Orientation(WUX::Controls::Orientation::Horizontal);
+                    line2.Spacing(8);
+
+                    if (!s.repoOrFolder.empty())
+                    {
+                        auto fText = WUX::Controls::TextBlock();
+                        fText.Text(winrt::hstring{ s.repoOrFolder });
+                        fText.FontSize(11);
+                        fText.Opacity(0.75);
+                        line2.Children().Append(fText);
+                    }
+                    if (!s.issueHint.empty())
+                    {
+                        auto iBadge = WUX::Controls::Border();
+                        iBadge.CornerRadius(WUX::CornerRadiusHelper::FromUniformRadius(3));
+                        iBadge.Padding(WUX::ThicknessHelper::FromLengths(4, 0, 4, 1));
+                        iBadge.Background(WUX::Media::SolidColorBrush{ Windows::UI::ColorHelper::FromArgb(72, 255, 193, 7) });
+                        auto iText = WUX::Controls::TextBlock();
+                        iText.Text(winrt::hstring{ s.issueHint });
+                        iText.FontSize(10);
+                        iText.FontWeight(Windows::UI::Text::FontWeights::SemiBold());
+                        iBadge.Child(iText);
+                        line2.Children().Append(iBadge);
+                    }
+                    if (!s.updatedDisplay.empty())
+                    {
+                        auto timeText = WUX::Controls::TextBlock();
+                        timeText.Text(winrt::hstring{ s.updatedDisplay });
+                        timeText.FontSize(11);
+                        timeText.Opacity(0.6);
+                        line2.Children().Append(timeText);
+                    }
+
+                    stack.Children().Append(line1);
+                    stack.Children().Append(line2);
+                    items.Append(stack);
+                }
+
+                emptyText.Visibility(filteredSessions->empty() ? WUX::Visibility::Visible : WUX::Visibility::Collapsed);
+                if (!filteredSessions->empty())
+                {
+                    listView.SelectedIndex(0);
+                    if (*primaryBtnHolder) primaryBtnHolder->IsEnabled(true);
+                }
+                else
+                {
+                    if (*primaryBtnHolder) primaryBtnHolder->IsEnabled(false);
+                }
+            };
+
+            listView.SelectionChanged([listView, primaryBtnHolder](auto&&, auto&&) {
+                if (*primaryBtnHolder) primaryBtnHolder->IsEnabled(listView.SelectedIndex() >= 0);
+            });
+
+            agentCombo.SelectionChanged([rebuildList](auto&&, auto&&) {
+                rebuildList();
+            });
+
+            searchBox.TextChanged([rebuildList](auto&&, auto&&) {
+                rebuildList();
+            });
+
+            auto launchSelected = [weakThis, filteredSessions, listView, yoloCheck]() {
+                if (auto p = weakThis.get())
+                {
+                    const auto idx = listView.SelectedIndex();
+                    if (idx >= 0 && static_cast<size_t>(idx) < filteredSessions->size())
+                    {
+                        const bool isYolo = yoloCheck.IsChecked() && yoloCheck.IsChecked().Value();
+                        p->_LaunchAgentSession((*filteredSessions)[static_cast<size_t>(idx)], isYolo);
+                    }
+                }
+            };
+
+            listView.DoubleTapped([weakThis, launchSelected](auto&&, auto&&) {
+                launchSelected();
+                if (auto p = weakThis.get())
+                {
+                    p->_CloseModalOverlay();
+                }
+            });
+
+            // Scan sessions off the UI thread and populate when ready
+            auto dispatcher = self->Dispatcher();
+            std::thread([dispatcher, allSessions, loadingPanel, loadingRing, rebuildList]() {
+                auto results = AgentSessionEnumerator::EnumerateAll();
+                dispatcher.RunAsync(CoreDispatcherPriority::Normal,
+                    [allSessions, results = std::move(results), loadingPanel, loadingRing, rebuildList]() mutable {
+                        *allSessions = std::move(results);
+                        loadingRing.IsActive(false);
+                        loadingPanel.Visibility(WUX::Visibility::Collapsed);
+                        rebuildList();
+                    });
+            }).detach();
+
+            WUX::Controls::Button primaryBtn{ nullptr };
+            self->_ShowModalOverlay(L"Resume Agent Session",
+                                    rootPanel,
+                                    L"Resume",
+                                    launchSelected,
+                                    L"",
+                                    nullptr,
+                                    L"Cancel",
+                                    searchBox,
+                                    &primaryBtn);
+            *primaryBtnHolder = primaryBtn;
+            if (primaryBtn)
             {
-                auto props = winrt::Windows::Foundation::Collections::PropertySet();
-                props.Insert(L"Name", winrt::box_value(winrt::hstring(s.summary)));
-                props.Insert(L"Image", winrt::box_value(winrt::hstring(s.agentName)));
-                props.Insert(L"State", winrt::box_value(winrt::hstring(s.updatedAt)));
-                props.Insert(L"Provider", winrt::box_value(winrt::hstring(s.repository)));
-                props.Insert(L"Id", winrt::box_value(winrt::hstring(s.id)));
-                items.Append(props);
+                primaryBtn.IsEnabled(false);
             }
-
-            self->_copilotSessions = std::move(sessions);
-
-            if (auto listView = self->ContainerListView())
-            {
-                listView.ItemsSource(items);
-            }
-
-            if (auto noResults = self->ContainerPickerNoResults())
-            {
-                noResults.Visibility(self->_copilotSessions.empty() ? Visibility::Visible : Visibility::Collapsed);
-            }
-
-            self->_ShowDialogHelper(L"ContainerPickerDialog");
         });
     }
 
     // ─── WebView Browser Tab ────────────────────────────────────────────────
-    void TerminalPage::_CreateWebViewTab(const winrt::hstring& url, const winrt::hstring& title)
+    winrt::TerminalApp::Tab TerminalPage::_CreateWebViewTab(const winrt::hstring& url, const winrt::hstring& title)
     {
         auto webContent = winrt::make<WebViewPaneContent>(url, title);
         auto pane = std::make_shared<Pane>(webContent);
-        _CreateNewTabFromPane(pane);
+        auto tab = _CreateNewTabFromPane(pane);
+        if (tab)
+        {
+            if (auto tabImpl = _GetTabImpl(tab))
+            {
+                tabImpl->SetTabMetadata(L"", L"", L"Web", L"");
+            }
+        }
+        return tab;
+    }
+
+    // ─── GitHub PRs & Issues Sidebar (via gh CLI) ───────────────────────────
+    namespace
+    {
+        Windows::UI::Color parseHexColorOrDefault(std::wstring_view hex, Windows::UI::Color fallback)
+        {
+            if (hex.size() == 7 && hex.front() == L'#')
+            {
+                hex.remove_prefix(1);
+            }
+            if (hex.size() != 6)
+            {
+                return fallback;
+            }
+            auto hexVal = [](wchar_t c) -> int {
+                if (c >= L'0' && c <= L'9') return c - L'0';
+                if (c >= L'a' && c <= L'f') return 10 + (c - L'a');
+                if (c >= L'A' && c <= L'F') return 10 + (c - L'A');
+                return -1;
+            };
+            int vals[6]{};
+            for (int i = 0; i < 6; ++i)
+            {
+                vals[i] = hexVal(hex[static_cast<size_t>(i)]);
+                if (vals[i] < 0)
+                {
+                    return fallback;
+                }
+            }
+            const auto r = static_cast<uint8_t>((vals[0] << 4) | vals[1]);
+            const auto g = static_cast<uint8_t>((vals[2] << 4) | vals[3]);
+            const auto b = static_cast<uint8_t>((vals[4] << 4) | vals[5]);
+            return Windows::UI::ColorHelper::FromArgb(255, r, g, b);
+        }
+
+        Windows::UI::Color getGhStateColor(const GitHubCliHelper::GhItem& item)
+        {
+            const auto st = toLowerSidebar(item.state);
+            if (item.isDraft && st == L"open")
+            {
+                return Windows::UI::ColorHelper::FromArgb(255, 148, 163, 184);
+            }
+            if (st == L"merged")
+            {
+                return Windows::UI::ColorHelper::FromArgb(255, 168, 85, 247);
+            }
+            if (st == L"closed")
+            {
+                return item.isPr
+                           ? Windows::UI::ColorHelper::FromArgb(255, 239, 68, 68)
+                           : Windows::UI::ColorHelper::FromArgb(255, 168, 85, 247);
+            }
+            return Windows::UI::ColorHelper::FromArgb(255, 34, 197, 94);
+        }
+
+        WUX::Controls::Button makeCompactGhBtn(const wchar_t* glyph, const wchar_t* tooltip, Windows::UI::Color tint)
+        {
+            auto btn = WUX::Controls::Button();
+            btn.Padding(WUX::ThicknessHelper::FromLengths(4, 2, 4, 2));
+            btn.MinWidth(22);
+            btn.MinHeight(20);
+            btn.Background(WUX::Media::SolidColorBrush{ Windows::UI::ColorHelper::FromArgb(40, tint.R, tint.G, tint.B) });
+            btn.BorderThickness(WUX::ThicknessHelper::FromUniformLength(0));
+            WUX::Controls::FontIcon icon;
+            icon.FontFamily(WUX::Media::FontFamily{ L"Segoe Fluent Icons, Segoe MDL2 Assets" });
+            icon.Glyph(glyph);
+            icon.FontSize(10);
+            icon.Foreground(WUX::Media::SolidColorBrush{ tint });
+            btn.Content(icon);
+            WUX::Controls::ToolTipService::SetToolTip(btn, winrt::box_value(tooltip));
+            return btn;
+        }
+    }
+
+    void TerminalPage::_UpdateSidebarModeUI()
+    {
+        const bool isTabs = (_sidebarPanelMode == SidebarPanelMode::Tabs);
+        const bool isGh = (_sidebarPanelMode == SidebarPanelMode::GitHub);
+        const bool isPios = (_sidebarPanelMode == SidebarPanelMode::Pios);
+
+        if (auto tabsToolbar = this->SidebarTabsToolbar())
+        {
+            tabsToolbar.Visibility(isTabs ? WUX::Visibility::Visible : WUX::Visibility::Collapsed);
+        }
+        if (auto tabsList = this->VerticalTabListView())
+        {
+            tabsList.Visibility(isTabs ? WUX::Visibility::Visible : WUX::Visibility::Collapsed);
+        }
+        if (auto ghPanel = this->GitHubSidebarPanel())
+        {
+            ghPanel.Visibility(isGh ? WUX::Visibility::Visible : WUX::Visibility::Collapsed);
+        }
+        if (auto piosPanel = this->PiosSidebarPanel())
+        {
+            piosPanel.Visibility(isPios ? WUX::Visibility::Visible : WUX::Visibility::Collapsed);
+        }
+
+        const auto activeBg = WUX::Media::SolidColorBrush{ Windows::UI::ColorHelper::FromArgb(255, 0, 120, 212) };
+        const auto activeFg = WUX::Media::SolidColorBrush{ Windows::UI::Colors::White() };
+        const auto inactiveBg = WUX::Media::SolidColorBrush{ Windows::UI::ColorHelper::FromArgb(30, 255, 255, 255) };
+        const auto inactiveFg = WUX::Media::SolidColorBrush{ Windows::UI::ColorHelper::FromArgb(220, 230, 230, 230) };
+
+        if (auto tabsBtn = this->SidebarTabsModeButton())
+        {
+            tabsBtn.Background(isTabs ? activeBg : inactiveBg);
+            tabsBtn.Foreground(isTabs ? activeFg : inactiveFg);
+        }
+        if (auto ghBtn = this->SidebarGitHubModeButton())
+        {
+            ghBtn.Background(isGh ? activeBg : inactiveBg);
+            ghBtn.Foreground(isGh ? activeFg : inactiveFg);
+        }
+        if (auto piosBtn = this->SidebarPiosModeButton())
+        {
+            piosBtn.Background(isPios ? activeBg : inactiveBg);
+            piosBtn.Foreground(isPios ? activeFg : inactiveFg);
+        }
+        _UpdatePiosAutoRefreshTimer();
+    }
+
+    void TerminalPage::_UpdatePiosAutoRefreshTimer()
+    {
+        if (_sidebarPanelMode == SidebarPanelMode::Pios)
+        {
+            if (!_piosAutoRefreshTimer)
+            {
+                _piosAutoRefreshTimer = WUX::DispatcherTimer();
+                _piosAutoRefreshTimer.Interval(std::chrono::seconds(15));
+                auto weakThis = get_weak();
+                _piosAutoRefreshTimer.Tick([weakThis](auto&&, auto&&) {
+                    if (auto p = weakThis.get(); p && p->_sidebarPanelMode == SidebarPanelMode::Pios)
+                    {
+                        p->_RefreshPiosNodes();
+                    }
+                });
+            }
+            if (!_piosAutoRefreshTimer.IsEnabled())
+            {
+                _piosAutoRefreshTimer.Start();
+            }
+        }
+        else if (_piosAutoRefreshTimer && _piosAutoRefreshTimer.IsEnabled())
+        {
+            _piosAutoRefreshTimer.Stop();
+        }
+    }
+
+    void TerminalPage::_OnSidebarTabsModeClick(const IInspectable& /*sender*/, const WUX::RoutedEventArgs& /*eventArgs*/)
+    {
+        _sidebarPanelMode = SidebarPanelMode::Tabs;
+        _UpdateSidebarModeUI();
+    }
+
+    void TerminalPage::_OnSidebarGitHubModeClick(const IInspectable& /*sender*/, const WUX::RoutedEventArgs& /*eventArgs*/)
+    {
+        _sidebarPanelMode = SidebarPanelMode::GitHub;
+        _UpdateSidebarModeUI();
+        _InitGitHubSidebar();
+        if (!_ghHasLoadedOnce)
+        {
+            _RefreshGitHubTree();
+        }
+    }
+
+    void TerminalPage::_OnSidebarPiosModeClick(const IInspectable& /*sender*/, const WUX::RoutedEventArgs& /*eventArgs*/)
+    {
+        _sidebarPanelMode = SidebarPanelMode::Pios;
+        _UpdateSidebarModeUI();
+        if (!_piosHasLoadedOnce)
+        {
+            _RefreshPiosNodes();
+        }
+    }
+
+    void TerminalPage::_OnPiosRefreshClick(const IInspectable& /*sender*/, const WUX::RoutedEventArgs& /*eventArgs*/)
+    {
+        _RefreshPiosNodes();
+    }
+
+    void TerminalPage::_OnPiosOnlineOnlyToggled(const IInspectable& /*sender*/, const WUX::RoutedEventArgs& /*eventArgs*/)
+    {
+        if (auto cb = this->PiosOnlineOnlyCheck())
+        {
+            _piosOnlineOnly = cb.IsChecked() && cb.IsChecked().Value();
+        }
+        _RebuildPiosNodesUI();
+    }
+
+    void TerminalPage::_RefreshPiosNodes()
+    {
+        _piosHasLoadedOnce = true;
+        const uint64_t gen = ++_piosScanGeneration;
+
+        if (auto ring = this->PiosLoadingRing())
+        {
+            ring.IsActive(true);
+            ring.Visibility(WUX::Visibility::Visible);
+        }
+        if (auto status = this->PiosStatusText())
+        {
+            status.Text(L"Scanning 192.168.0.200–210...");
+        }
+
+        auto weakThis = get_weak();
+        auto dispatcher = Dispatcher();
+        std::thread([weakThis, dispatcher, gen]() {
+            auto nodes = PiosClusterHelper::ScanNodeRange(200, 210);
+            dispatcher.RunAsync(CoreDispatcherPriority::Normal, [weakThis, gen, nodes = std::move(nodes)]() mutable {
+                auto page = weakThis.get();
+                if (!page || page->_piosScanGeneration != gen)
+                {
+                    return;
+                }
+                if (auto ring = page->PiosLoadingRing())
+                {
+                    ring.IsActive(false);
+                    ring.Visibility(WUX::Visibility::Collapsed);
+                }
+                page->_piosNodes = std::move(nodes);
+                int onlineCount = 0;
+                int totalGpus = 0;
+                int totalNvme = 0;
+                for (const auto& n : page->_piosNodes)
+                {
+                    if (n.online)
+                    {
+                        ++onlineCount;
+                        totalGpus += static_cast<int>(n.gpus.size());
+                        if (n.hasNvme) ++totalNvme;
+                    }
+                }
+                if (auto status = page->PiosStatusText())
+                {
+                    std::wstring msg = std::to_wstring(onlineCount) + L"/" + std::to_wstring(page->_piosNodes.size()) + L" online";
+                    if (totalGpus > 0) msg += L" · " + std::to_wstring(totalGpus) + L" GPUs";
+                    if (totalNvme > 0) msg += L" · " + std::to_wstring(totalNvme) + L" NVMe";
+                    msg += L" · live 15s";
+                    status.Text(winrt::hstring{ msg });
+                }
+                page->_RebuildPiosNodesUI();
+            });
+        }).detach();
+    }
+
+    namespace
+    {
+        std::wstring formatPiosUptime(int64_t sec)
+        {
+            if (sec < 60) return std::to_wstring(sec) + L"s";
+            const int64_t m = sec / 60;
+            if (m < 60) return std::to_wstring(m) + L"m";
+            const int64_t h = m / 60;
+            if (h < 24) return std::to_wstring(h) + L"h " + std::to_wstring(m % 60) + L"m";
+            return std::to_wstring(h / 24) + L"d " + std::to_wstring(h % 24) + L"h";
+        }
+
+        std::wstring formatBytesGiB(int64_t bytes)
+        {
+            if (bytes <= 0) return L"0G";
+            const double gib = static_cast<double>(bytes) / (1024.0 * 1024.0 * 1024.0);
+            wchar_t buf[32] = {};
+            if (gib >= 10.0) swprintf_s(buf, L"%.0fG", gib);
+            else swprintf_s(buf, L"%.1fG", gib);
+            return buf;
+        }
+    }
+
+    void TerminalPage::_RebuildPiosNodesUI()
+    {
+        auto listView = this->PiosNodeListView();
+        if (!listView)
+        {
+            return;
+        }
+        auto lvItems = listView.Items();
+        lvItems.Clear();
+
+        if (_piosNodes.empty())
+        {
+            auto empty = WUX::Controls::TextBlock();
+            empty.Text(L"Click Refresh to scan 192.168.0.200–210.");
+            empty.FontSize(11);
+            empty.Opacity(0.6);
+            empty.Margin(WUX::ThicknessHelper::FromUniformLength(8));
+            lvItems.Append(empty);
+            return;
+        }
+
+        // Show online nodes first, then offline nodes
+        std::vector<const PiosClusterHelper::PiosNodeInfo*> ordered;
+        for (const auto& n : _piosNodes)
+        {
+            if (n.online) ordered.push_back(&n);
+        }
+        if (!_piosOnlineOnly)
+        {
+            for (const auto& n : _piosNodes)
+            {
+                if (!n.online) ordered.push_back(&n);
+            }
+        }
+
+        auto weakThis = get_weak();
+        for (const auto* np : ordered)
+        {
+            const PiosClusterHelper::PiosNodeInfo node = *np;
+            if (!node.online)
+            {
+                auto offRow = WUX::Controls::Grid();
+                offRow.Padding(WUX::ThicknessHelper::FromLengths(8, 3, 6, 3));
+                offRow.CornerRadius(WUX::CornerRadiusHelper::FromUniformRadius(4));
+                offRow.Background(WUX::Media::SolidColorBrush{ Windows::UI::ColorHelper::FromArgb(8, 255, 255, 255) });
+
+                WUX::Controls::ColumnDefinition cDot, cIp, cState;
+                cDot.Width(WUX::GridLengthHelper::Auto());
+                cIp.Width(WUX::GridLengthHelper::FromValueAndType(1, WUX::GridUnitType::Star));
+                cState.Width(WUX::GridLengthHelper::Auto());
+                offRow.ColumnDefinitions().Append(cDot);
+                offRow.ColumnDefinitions().Append(cIp);
+                offRow.ColumnDefinitions().Append(cState);
+
+                auto dot = WUX::Controls::TextBlock();
+                dot.Text(L"\u25CB");
+                dot.FontSize(10);
+                dot.Opacity(0.4);
+                dot.Margin(WUX::ThicknessHelper::FromLengths(0, 0, 6, 0));
+                WUX::Controls::Grid::SetColumn(dot, 0);
+                offRow.Children().Append(dot);
+
+                auto ipTxt = WUX::Controls::TextBlock();
+                ipTxt.Text(winrt::hstring{ node.ip });
+                ipTxt.FontSize(11);
+                ipTxt.Opacity(0.48);
+                WUX::Controls::Grid::SetColumn(ipTxt, 1);
+                offRow.Children().Append(ipTxt);
+
+                auto stTxt = WUX::Controls::TextBlock();
+                stTxt.Text(L"Offline");
+                stTxt.FontSize(10);
+                stTxt.Opacity(0.4);
+                WUX::Controls::Grid::SetColumn(stTxt, 2);
+                offRow.Children().Append(stTxt);
+
+                lvItems.Append(offRow);
+                continue;
+            }
+
+            // Online node card
+            const auto green = Windows::UI::ColorHelper::FromArgb(255, 34, 197, 94);
+            auto card = WUX::Controls::Grid();
+            card.Padding(WUX::ThicknessHelper::FromLengths(6, 5, 4, 5));
+            card.CornerRadius(WUX::CornerRadiusHelper::FromUniformRadius(4));
+            card.Background(WUX::Media::SolidColorBrush{ Windows::UI::ColorHelper::FromArgb(22, 34, 197, 94) });
+
+            WUX::Controls::ColumnDefinition cBar, cBody;
+            cBar.Width(WUX::GridLengthHelper::Auto());
+            cBody.Width(WUX::GridLengthHelper::FromValueAndType(1, WUX::GridUnitType::Star));
+            card.ColumnDefinitions().Append(cBar);
+            card.ColumnDefinitions().Append(cBody);
+
+            auto bar = WUX::Controls::Border();
+            bar.Width(3);
+            bar.CornerRadius(WUX::CornerRadiusHelper::FromUniformRadius(1.5));
+            bar.Margin(WUX::ThicknessHelper::FromLengths(0, 1, 6, 1));
+            bar.Background(WUX::Media::SolidColorBrush{ green });
+            WUX::Controls::Grid::SetColumn(bar, 0);
+            card.Children().Append(bar);
+
+            auto body = WUX::Controls::StackPanel();
+            body.Spacing(3);
+            WUX::Controls::Grid::SetColumn(body, 1);
+
+            // Line 1: IP + version + action icons
+            auto line1 = WUX::Controls::Grid();
+            WUX::Controls::ColumnDefinition l1Ip, l1Btns;
+            l1Ip.Width(WUX::GridLengthHelper::FromValueAndType(1, WUX::GridUnitType::Star));
+            l1Btns.Width(WUX::GridLengthHelper::Auto());
+            line1.ColumnDefinitions().Append(l1Ip);
+            line1.ColumnDefinitions().Append(l1Btns);
+
+            auto ipStack = WUX::Controls::StackPanel();
+            ipStack.Orientation(WUX::Controls::Orientation::Horizontal);
+            ipStack.Spacing(5);
+            ipStack.Background(WUX::Media::SolidColorBrush{ Windows::UI::ColorHelper::FromArgb(1, 0, 0, 0) });
+
+            auto ipText = WUX::Controls::TextBlock();
+            ipText.Text(winrt::hstring{ node.ip });
+            ipText.FontSize(11.5);
+            ipText.FontWeight(Windows::UI::Text::FontWeights::SemiBold());
+            ipText.VerticalAlignment(WUX::VerticalAlignment::Center);
+            ipStack.Children().Append(ipText);
+
+            if (!node.version.empty())
+            {
+                auto verText = WUX::Controls::TextBlock();
+                verText.Text(winrt::hstring{ node.version });
+                verText.FontSize(9.5);
+                verText.Opacity(0.65);
+                verText.VerticalAlignment(WUX::VerticalAlignment::Center);
+                ipStack.Children().Append(verText);
+            }
+            ipStack.Tapped([weakThis, node](auto&&, auto&&) {
+                if (auto p = weakThis.get()) p->_ShowPiosNodeInspectorOverlay(node);
+            });
+            WUX::Controls::Grid::SetColumn(ipStack, 0);
+            line1.Children().Append(ipStack);
+
+            auto btns = WUX::Controls::StackPanel();
+            btns.Orientation(WUX::Controls::Orientation::Horizontal);
+            btns.Spacing(2);
+
+            auto termBtn = makeCompactGhBtn(L"\xE756", L"PIOS Terminal (/api/terminal?cmd=...)", Windows::UI::ColorHelper::FromArgb(255, 16, 185, 129));
+            termBtn.Click([weakThis, ip = node.ip](auto&&, auto&&) {
+                if (auto p = weakThis.get()) p->_ShowPiosTerminalOverlay(ip);
+            });
+            btns.Children().Append(termBtn);
+
+            auto inspectBtn = makeCompactGhBtn(L"\xE721", L"Inspect & Discover API", Windows::UI::ColorHelper::FromArgb(255, 56, 189, 248));
+            inspectBtn.Click([weakThis, node](auto&&, auto&&) {
+                if (auto p = weakThis.get()) p->_ShowPiosNodeInspectorOverlay(node);
+            });
+            btns.Children().Append(inspectBtn);
+
+            const std::wstring dashUrl = L"http://" + node.ip + L"/";
+            auto webBtn = makeCompactGhBtn(L"\xE774", L"Open Dashboard in Web Tab", Windows::UI::ColorHelper::FromArgb(255, 168, 85, 247));
+            webBtn.Click([weakThis, dashUrl, ip = node.ip](auto&&, auto&&) {
+                if (auto p = weakThis.get()) p->_CreateWebViewTab(winrt::hstring{ dashUrl }, winrt::hstring{ L"PIOS " + ip });
+            });
+            btns.Children().Append(webBtn);
+
+            auto extBtn = makeCompactGhBtn(L"\xE8A7", L"Open Dashboard in Browser", Windows::UI::ColorHelper::FromArgb(255, 148, 163, 184));
+            extBtn.Click([weakThis, dashUrl](auto&&, auto&&) {
+                if (auto p = weakThis.get()) p->_OpenExternalBrowser(dashUrl);
+            });
+            btns.Children().Append(extBtn);
+
+            WUX::Controls::Grid::SetColumn(btns, 1);
+            line1.Children().Append(btns);
+            body.Children().Append(line1);
+
+            // Line 2: Hardware pills (GPUs, NVMe, V3D, RAM, WALFS, uptime)
+            auto pills = WUX::Controls::StackPanel();
+            pills.Orientation(WUX::Controls::Orientation::Horizontal);
+            pills.Spacing(4);
+
+            auto addPill = [&pills](const std::wstring& text, Windows::UI::Color tint) {
+                auto b = WUX::Controls::Border();
+                b.CornerRadius(WUX::CornerRadiusHelper::FromUniformRadius(3));
+                b.Padding(WUX::ThicknessHelper::FromLengths(4, 0, 4, 1));
+                b.Background(WUX::Media::SolidColorBrush{ Windows::UI::ColorHelper::FromArgb(58, tint.R, tint.G, tint.B) });
+                auto tb = WUX::Controls::TextBlock();
+                tb.Text(winrt::hstring{ text });
+                tb.FontSize(9.5);
+                tb.FontWeight(Windows::UI::Text::FontWeights::SemiBold());
+                b.Child(tb);
+                pills.Children().Append(b);
+            };
+
+            if (!node.gpus.empty())
+            {
+                std::wstring gpuLabel = std::to_wstring(node.gpus.size()) + L"\x00D7 GPU";
+                addPill(gpuLabel, Windows::UI::ColorHelper::FromArgb(255, 168, 85, 247));
+            }
+            else if (node.v3dSeen)
+            {
+                addPill(L"V3D", Windows::UI::ColorHelper::FromArgb(255, 56, 189, 248));
+            }
+
+            if (node.hasNvme)
+            {
+                addPill(L"NVMe", Windows::UI::ColorHelper::FromArgb(255, 245, 158, 11));
+            }
+
+            if (node.ramInstalledBytes > 0)
+            {
+                addPill(formatBytesGiB(node.ramInstalledBytes) + L" RAM", Windows::UI::ColorHelper::FromArgb(255, 59, 130, 246));
+            }
+
+            if (node.walfsMounted && node.walfsRegionBytes > 0)
+            {
+                addPill(L"WALFS " + formatBytesGiB(node.walfsRegionBytes), Windows::UI::ColorHelper::FromArgb(255, 16, 185, 129));
+            }
+
+            auto upTxt = WUX::Controls::TextBlock();
+            upTxt.Text(winrt::hstring{ formatPiosUptime(node.uptimeSec) + L" · " + std::to_wstring(node.latencyMs) + L"ms" });
+            upTxt.FontSize(9.5);
+            upTxt.Opacity(0.62);
+            upTxt.VerticalAlignment(WUX::VerticalAlignment::Center);
+            pills.Children().Append(upTxt);
+
+            pills.Background(WUX::Media::SolidColorBrush{ Windows::UI::ColorHelper::FromArgb(1, 0, 0, 0) });
+            pills.Tapped([weakThis, node](auto&&, auto&&) {
+                if (auto p = weakThis.get()) p->_ShowPiosNodeInspectorOverlay(node);
+            });
+            body.Children().Append(pills);
+            card.Children().Append(body);
+
+            // Context menu
+            auto menu = WUX::Controls::MenuFlyout();
+            auto addMi = [&menu](const wchar_t* text, const wchar_t* glyph, std::function<void()> fn) {
+                auto mi = WUX::Controls::MenuFlyoutItem();
+                mi.Text(text);
+                WUX::Controls::FontIcon ic;
+                ic.FontFamily(WUX::Media::FontFamily{ L"Segoe Fluent Icons, Segoe MDL2 Assets" });
+                ic.Glyph(glyph);
+                mi.Icon(ic);
+                mi.Click([fn = std::move(fn)](auto&&, auto&&) { fn(); });
+                menu.Items().Append(mi);
+            };
+            addMi(L"PIOS Terminal (/api/terminal)...", L"\xE756", [weakThis, ip = node.ip]() {
+                if (auto p = weakThis.get()) p->_ShowPiosTerminalOverlay(ip);
+            });
+            addMi(L"Inspect & Discover API...", L"\xE721", [weakThis, node]() {
+                if (auto p = weakThis.get()) p->_ShowPiosNodeInspectorOverlay(node);
+            });
+            addMi(L"Open Dashboard (Web Tab)", L"\xE774", [weakThis, dashUrl, ip = node.ip]() {
+                if (auto p = weakThis.get()) p->_CreateWebViewTab(winrt::hstring{ dashUrl }, winrt::hstring{ L"PIOS " + ip });
+            });
+            addMi(L"Open /dashboard (Web Tab)", L"\xE774", [weakThis, ip = node.ip]() {
+                if (auto p = weakThis.get()) p->_CreateWebViewTab(winrt::hstring{ L"http://" + ip + L"/dashboard" }, winrt::hstring{ L"PIOS /dashboard " + ip });
+            });
+            addMi(L"Open Dashboard (External Browser)", L"\xE8A7", [weakThis, dashUrl]() {
+                if (auto p = weakThis.get()) p->_OpenExternalBrowser(dashUrl);
+            });
+            addMi(L"Open /api/status (Web Tab)", L"\xE943", [weakThis, ip = node.ip]() {
+                if (auto p = weakThis.get()) p->_CreateWebViewTab(winrt::hstring{ L"http://" + ip + L"/api/status" }, winrt::hstring{ L"Status " + ip });
+            });
+            addMi(L"Open /picoscript (Web Tab)", L"\xE943", [weakThis, ip = node.ip]() {
+                if (auto p = weakThis.get()) p->_CreateWebViewTab(winrt::hstring{ L"http://" + ip + L"/picoscript" }, winrt::hstring{ L"PicoScript " + ip });
+            });
+            card.ContextFlyout(menu);
+
+            // Tooltip
+            std::wstring tip = node.ip + L" (" + node.version + L")\nCPU: " +
+                               std::to_wstring(node.cpuPermille / 10) + L"." + std::to_wstring(node.cpuPermille % 10) + L"% @ " +
+                               std::to_wstring(node.cpuMhz) + L" MHz";
+            if (!node.gpus.empty())
+            {
+                tip += L"\nGPUs:";
+                for (const auto& g : node.gpus)
+                {
+                    tip += L"\n  " + g.bdf + L" " + g.model + (g.vramC >= 0 ? (L" (VRAM " + std::to_wstring(g.vramC) + L"\x00B0C)") : L"");
+                }
+            }
+            if (node.hasNvme) tip += L"\nNVMe: " + node.nvmeSummary;
+            WUX::Controls::ToolTipService::SetToolTip(card, winrt::box_value(winrt::hstring{ tip }));
+
+            lvItems.Append(card);
+        }
+    }
+
+    void TerminalPage::_ShowPiosNodeInspectorOverlay(const PiosClusterHelper::PiosNodeInfo& node)
+    {
+        auto weakThis = get_weak();
+        const std::wstring ip = node.ip;
+        const std::wstring dashUrl = L"http://" + ip + L"/";
+
+        auto panel = WUX::Controls::StackPanel();
+        panel.Spacing(8);
+        panel.MinWidth(560);
+        panel.MaxWidth(600);
+
+        // Hardware summary card
+        auto hwText = WUX::Controls::TextBlock();
+        std::wstring hw = L"Version: " + (node.version.empty() ? L"unknown" : node.version) +
+                          L"  ·  Uptime: " + formatPiosUptime(node.uptimeSec) +
+                          L"  ·  Latency: " + std::to_wstring(node.latencyMs) + L"ms\n" +
+                          L"CPU: " + std::to_wstring(node.cpuPermille / 10) + L"." + std::to_wstring(node.cpuPermille % 10) +
+                          L"% @ " + std::to_wstring(node.cpuMhz) + L" MHz" +
+                          L"  ·  RAM: " + formatBytesGiB(node.ramInstalledBytes) +
+                          L"  ·  NIC: " + std::to_wstring(node.nicLinkMbps) + L" Mbps\n" +
+                          L"WALFS: " + (node.walfsMounted ? (L"Mounted (" + formatBytesGiB(node.walfsRegionBytes) + L", used " + formatBytesGiB(node.walfsUsedBytes) + L")") : L"Not mounted") +
+                          L"\nNVMe: " + (node.hasNvme ? node.nvmeSummary : L"None detected");
+        if (node.v3dSeen)
+        {
+            hw += L"\nOnboard GPU: VideoCore V3D (" + std::to_wstring(node.v3dCores) + L" core, " + std::to_wstring(node.v3dSlices) + L" slices)";
+        }
+        if (!node.gpus.empty())
+        {
+            hw += L"\nDiscrete GPUs (" + std::to_wstring(node.gpus.size()) + L"):";
+            for (const auto& g : node.gpus)
+            {
+                hw += L"\n  • " + g.bdf + L"  " + g.model + (g.mapped ? L"  [mapped]" : L"  [unmapped]");
+                if (g.vramC >= 0) hw += L"  VRAM " + std::to_wstring(g.vramC) + L"\x00B0C";
+                if (g.pkgC >= 0) hw += L"  PKG " + std::to_wstring(g.pkgC) + L"\x00B0C";
+            }
+        }
+        else
+        {
+            hw += L"\nDiscrete GPUs: None reported";
+        }
+        hwText.Text(winrt::hstring{ hw });
+        hwText.FontSize(11.5);
+        hwText.TextWrapping(WUX::TextWrapping::Wrap);
+        hwText.IsTextSelectionEnabled(true);
+        panel.Children().Append(hwText);
+
+        auto openTermBtn = WUX::Controls::Button();
+        openTermBtn.Content(winrt::box_value(L"Open PIOS Terminal (>_ )"));
+        openTermBtn.FontSize(11.5);
+        openTermBtn.Padding(WUX::ThicknessHelper::FromLengths(10, 4, 10, 4));
+        openTermBtn.Click([weakThis, ip](auto&&, auto&&) {
+            if (auto p = weakThis.get()) p->_ShowPiosTerminalOverlay(ip);
+        });
+        panel.Children().Append(openTermBtn);
+
+        // API Discovery section
+        auto discHdr = WUX::Controls::TextBlock();
+        discHdr.Text(L"API Discovery (click an endpoint to fetch):");
+        discHdr.FontSize(11.5);
+        discHdr.FontWeight(Windows::UI::Text::FontWeights::SemiBold());
+        discHdr.Margin(WUX::ThicknessHelper::FromLengths(0, 6, 0, 0));
+        panel.Children().Append(discHdr);
+
+        auto discPanel = WUX::Controls::StackPanel();
+        discPanel.Spacing(3);
+        auto discLoading = WUX::Controls::TextBlock();
+        discLoading.Text(L"Probing PIOS endpoints...");
+        discLoading.FontSize(11);
+        discLoading.Opacity(0.7);
+        discPanel.Children().Append(discLoading);
+        panel.Children().Append(discPanel);
+
+        // Interactive GET explorer
+        auto reqRow = WUX::Controls::Grid();
+        reqRow.ColumnSpacing(6);
+        reqRow.Margin(WUX::ThicknessHelper::FromLengths(0, 6, 0, 0));
+        WUX::Controls::ColumnDefinition cPath, cSend;
+        cPath.Width(WUX::GridLengthHelper::FromValueAndType(1, WUX::GridUnitType::Star));
+        cSend.Width(WUX::GridLengthHelper::Auto());
+        reqRow.ColumnDefinitions().Append(cPath);
+        reqRow.ColumnDefinitions().Append(cSend);
+
+        auto pathBox = WUX::Controls::TextBox();
+        pathBox.Text(L"/api/status");
+        pathBox.FontSize(11.5);
+        WUX::Controls::Grid::SetColumn(pathBox, 0);
+        reqRow.Children().Append(pathBox);
+
+        auto sendBtn = WUX::Controls::Button();
+        sendBtn.Content(winrt::box_value(L"Send GET"));
+        sendBtn.FontSize(11.5);
+        WUX::Controls::Grid::SetColumn(sendBtn, 1);
+        reqRow.Children().Append(sendBtn);
+        panel.Children().Append(reqRow);
+
+        auto respBorder = WUX::Controls::Border();
+        respBorder.CornerRadius(WUX::CornerRadiusHelper::FromUniformRadius(4));
+        respBorder.Padding(WUX::ThicknessHelper::FromUniformLength(8));
+        respBorder.Background(WUX::Media::SolidColorBrush{ Windows::UI::ColorHelper::FromArgb(30, 0, 0, 0) });
+        auto respScroller = WUX::Controls::ScrollViewer();
+        respScroller.MaxHeight(180);
+        respScroller.HorizontalScrollBarVisibility(WUX::Controls::ScrollBarVisibility::Auto);
+        auto respText = WUX::Controls::TextBlock();
+        respText.FontFamily(WUX::Media::FontFamily{ L"Cascadia Mono, Consolas" });
+        respText.FontSize(11);
+        respText.TextWrapping(WUX::TextWrapping::Wrap);
+        respText.IsTextSelectionEnabled(true);
+        respText.Text(winrt::hstring{ node.rawStatusJson });
+        respScroller.Content(respText);
+        respBorder.Child(respScroller);
+        panel.Children().Append(respBorder);
+
+        auto dispatcher = Dispatcher();
+        auto fetchPath = [dispatcher, ip, pathBox, respText](const std::wstring& targetPath) {
+            pathBox.Text(winrt::hstring{ targetPath });
+            respText.Text(winrt::hstring{ L"GET http://" + ip + targetPath + L" ..." });
+            std::thread([dispatcher, ip, targetPath, respText]() {
+                const auto r = PiosClusterHelper::HttpGet(ip, 80, targetPath, 800, 2000, 64 * 1024);
+                dispatcher.RunAsync(CoreDispatcherPriority::Normal, [r, respText]() {
+                    if (!r.ok)
+                    {
+                        respText.Text(winrt::hstring{ L"Error: " + r.error });
+                        return;
+                    }
+                    std::wstring header = L"HTTP " + std::to_wstring(r.statusCode) +
+                                          L"  (" + std::to_wstring(r.bodyUtf8.size()) + L" bytes, " +
+                                          std::to_wstring(r.latencyMs) + L"ms)\n\n";
+                    respText.Text(winrt::hstring{ header + GitHubCliHelper::detail::Utf8ToWide(r.bodyUtf8) });
+                });
+            }).detach();
+        };
+
+        sendBtn.Click([pathBox, fetchPath](auto&&, auto&&) {
+            fetchPath(std::wstring{ pathBox.Text() });
+        });
+        pathBox.KeyDown([pathBox, fetchPath](auto&&, const WUX::Input::KeyRoutedEventArgs& e) {
+            if (e.Key() == Windows::System::VirtualKey::Enter)
+            {
+                fetchPath(std::wstring{ pathBox.Text() });
+                e.Handled(true);
+            }
+        });
+
+        // Probe known endpoints off UI thread
+        std::thread([dispatcher, ip, discPanel, fetchPath]() {
+            auto eps = PiosClusterHelper::DiscoverNodeApi(ip);
+            dispatcher.RunAsync(CoreDispatcherPriority::Normal, [eps = std::move(eps), discPanel, fetchPath]() mutable {
+                discPanel.Children().Clear();
+                for (const auto& ep : eps)
+                {
+                    auto row = WUX::Controls::Grid();
+                    row.Padding(WUX::ThicknessHelper::FromLengths(4, 2, 4, 2));
+                    row.CornerRadius(WUX::CornerRadiusHelper::FromUniformRadius(3));
+                    row.Background(WUX::Media::SolidColorBrush{ Windows::UI::ColorHelper::FromArgb(16, 255, 255, 255) });
+
+                    WUX::Controls::ColumnDefinition cCode, cP, cPrev;
+                    cCode.Width(WUX::GridLengthHelper::Auto());
+                    cP.Width(WUX::GridLengthHelper::Auto());
+                    cPrev.Width(WUX::GridLengthHelper::FromValueAndType(1, WUX::GridUnitType::Star));
+                    row.ColumnDefinitions().Append(cCode);
+                    row.ColumnDefinitions().Append(cP);
+                    row.ColumnDefinitions().Append(cPrev);
+
+                    Windows::UI::Color sc = Windows::UI::ColorHelper::FromArgb(255, 148, 163, 184);
+                    if (ep.httpStatus == 200) sc = Windows::UI::ColorHelper::FromArgb(255, 34, 197, 94);
+                    else if (ep.httpStatus == 401 || ep.httpStatus == 403) sc = Windows::UI::ColorHelper::FromArgb(255, 245, 158, 11);
+                    else if (ep.httpStatus >= 500) sc = Windows::UI::ColorHelper::FromArgb(255, 239, 68, 68);
+
+                    auto badge = WUX::Controls::Border();
+                    badge.CornerRadius(WUX::CornerRadiusHelper::FromUniformRadius(3));
+                    badge.Padding(WUX::ThicknessHelper::FromLengths(4, 0, 4, 1));
+                    badge.Margin(WUX::ThicknessHelper::FromLengths(0, 0, 6, 0));
+                    badge.Background(WUX::Media::SolidColorBrush{ Windows::UI::ColorHelper::FromArgb(58, sc.R, sc.G, sc.B) });
+                    auto ct = WUX::Controls::TextBlock();
+                    ct.Text(winrt::hstring{ ep.reachable ? std::to_wstring(ep.httpStatus) : L"ERR" });
+                    ct.FontSize(9.5);
+                    ct.FontWeight(Windows::UI::Text::FontWeights::SemiBold());
+                    badge.Child(ct);
+                    WUX::Controls::Grid::SetColumn(badge, 0);
+                    row.Children().Append(badge);
+
+                    auto pt = WUX::Controls::TextBlock();
+                    pt.Text(winrt::hstring{ ep.path });
+                    pt.FontFamily(WUX::Media::FontFamily{ L"Cascadia Mono, Consolas" });
+                    pt.FontSize(10.5);
+                    pt.Margin(WUX::ThicknessHelper::FromLengths(0, 0, 8, 0));
+                    WUX::Controls::Grid::SetColumn(pt, 1);
+                    row.Children().Append(pt);
+
+                    auto pr = WUX::Controls::TextBlock();
+                    pr.Text(winrt::hstring{ ep.preview });
+                    pr.FontSize(10);
+                    pr.Opacity(0.6);
+                    pr.TextTrimming(WUX::TextTrimming::CharacterEllipsis);
+                    pr.MaxLines(1);
+                    WUX::Controls::Grid::SetColumn(pr, 2);
+                    row.Children().Append(pr);
+
+                    row.Tapped([path = ep.path, fetchPath](auto&&, auto&&) {
+                        fetchPath(path);
+                    });
+                    discPanel.Children().Append(row);
+                }
+            });
+        }).detach();
+
+        _ShowModalOverlay(winrt::hstring{ L"PIOS Node: " + ip },
+                          panel,
+                          L"Open Dashboard (Tab)",
+                          [weakThis, dashUrl, ip]() {
+                              if (auto p = weakThis.get()) p->_CreateWebViewTab(winrt::hstring{ dashUrl }, winrt::hstring{ L"PIOS " + ip });
+                          },
+                          L"Open in Browser",
+                          [weakThis, dashUrl]() {
+                              if (auto p = weakThis.get()) p->_OpenExternalBrowser(dashUrl);
+                          },
+                          L"Close",
+                          pathBox);
+    }
+
+    void TerminalPage::_ShowPiosTerminalOverlay(const std::wstring& initialIp)
+    {
+        auto weakThis = get_weak();
+        auto dispatcher = Dispatcher();
+
+        // Collect online node IPs (always include initialIp if provided)
+        std::vector<std::wstring> onlineIps;
+        for (const auto& n : _piosNodes)
+        {
+            if (n.online)
+            {
+                onlineIps.push_back(n.ip);
+            }
+        }
+        if (!initialIp.empty() && std::find(onlineIps.begin(), onlineIps.end(), initialIp) == onlineIps.end())
+        {
+            onlineIps.insert(onlineIps.begin(), initialIp);
+        }
+
+        auto panel = WUX::Controls::StackPanel();
+        panel.Spacing(8);
+        panel.MinWidth(600);
+        panel.MaxWidth(640);
+
+        // Target node selector row
+        auto targetRow = WUX::Controls::Grid();
+        targetRow.ColumnSpacing(8);
+        WUX::Controls::ColumnDefinition cLbl, cCombo, cHint;
+        cLbl.Width(WUX::GridLengthHelper::Auto());
+        cCombo.Width(WUX::GridLengthHelper::FromPixels(210));
+        cHint.Width(WUX::GridLengthHelper::FromValueAndType(1, WUX::GridUnitType::Star));
+        targetRow.ColumnDefinitions().Append(cLbl);
+        targetRow.ColumnDefinitions().Append(cCombo);
+        targetRow.ColumnDefinitions().Append(cHint);
+
+        auto nodeLbl = WUX::Controls::TextBlock();
+        nodeLbl.Text(L"Node:");
+        nodeLbl.VerticalAlignment(WUX::VerticalAlignment::Center);
+        WUX::Controls::Grid::SetColumn(nodeLbl, 0);
+        targetRow.Children().Append(nodeLbl);
+
+        auto nodeCombo = WUX::Controls::ComboBox();
+        nodeCombo.HorizontalAlignment(WUX::HorizontalAlignment::Stretch);
+        int32_t selectedIdx = 0;
+        for (size_t i = 0; i < onlineIps.size(); ++i)
+        {
+            nodeCombo.Items().Append(winrt::box_value(winrt::hstring{ onlineIps[i] }));
+            if (!initialIp.empty() && onlineIps[i] == initialIp)
+            {
+                selectedIdx = gsl::narrow_cast<int32_t>(i);
+            }
+        }
+        const int32_t allNodesIdx = gsl::narrow_cast<int32_t>(onlineIps.size());
+        if (onlineIps.size() > 1)
+        {
+            nodeCombo.Items().Append(winrt::box_value(winrt::hstring{
+                L"All Online Nodes (" + std::to_wstring(onlineIps.size()) + L")" }));
+        }
+        if (nodeCombo.Items().Size() > 0)
+        {
+            nodeCombo.SelectedIndex(selectedIdx);
+        }
+        WUX::Controls::Grid::SetColumn(nodeCombo, 1);
+        targetRow.Children().Append(nodeCombo);
+
+        auto endpointHint = WUX::Controls::TextBlock();
+        endpointHint.Text(L"GET /api/terminal?cmd=...");
+        endpointHint.FontFamily(WUX::Media::FontFamily{ L"Cascadia Mono, Consolas" });
+        endpointHint.FontSize(10.5);
+        endpointHint.Opacity(0.6);
+        endpointHint.VerticalAlignment(WUX::VerticalAlignment::Center);
+        WUX::Controls::Grid::SetColumn(endpointHint, 2);
+        targetRow.Children().Append(endpointHint);
+        panel.Children().Append(targetRow);
+
+        // Transcript output area
+        auto respBorder = WUX::Controls::Border();
+        respBorder.CornerRadius(WUX::CornerRadiusHelper::FromUniformRadius(4));
+        respBorder.Padding(WUX::ThicknessHelper::FromUniformLength(8));
+        respBorder.Background(WUX::Media::SolidColorBrush{ Windows::UI::ColorHelper::FromArgb(36, 0, 0, 0) });
+        respBorder.BorderThickness(WUX::ThicknessHelper::FromUniformLength(1));
+        respBorder.BorderBrush(WUX::Media::SolidColorBrush{ Windows::UI::ColorHelper::FromArgb(36, 255, 255, 255) });
+
+        auto respScroller = WUX::Controls::ScrollViewer();
+        respScroller.Height(280);
+        respScroller.HorizontalScrollBarVisibility(WUX::Controls::ScrollBarVisibility::Auto);
+        respScroller.VerticalScrollBarVisibility(WUX::Controls::ScrollBarVisibility::Auto);
+
+        auto respText = WUX::Controls::TextBlock();
+        respText.FontFamily(WUX::Media::FontFamily{ L"Cascadia Mono, Consolas" });
+        respText.FontSize(11);
+        respText.TextWrapping(WUX::TextWrapping::Wrap);
+        respText.IsTextSelectionEnabled(true);
+        respScroller.Content(respText);
+        respBorder.Child(respScroller);
+
+        auto transcript = std::make_shared<std::wstring>();
+        auto history = std::make_shared<std::vector<std::wstring>>();
+        auto historyPos = std::make_shared<int>(-1);
+
+        auto appendTranscript = [transcript, respText, respScroller](const std::wstring& chunk) {
+            if (!transcript->empty() && transcript->back() != L'\n')
+            {
+                transcript->push_back(L'\n');
+            }
+            if (!transcript->empty())
+            {
+                transcript->push_back(L'\n');
+            }
+            transcript->append(chunk);
+            if (transcript->size() > 64 * 1024)
+            {
+                *transcript = transcript->substr(transcript->size() - 48 * 1024);
+            }
+            respText.Text(winrt::hstring{ *transcript });
+            respScroller.UpdateLayout();
+            respScroller.ChangeView(nullptr, respScroller.ScrollableHeight(), nullptr);
+        };
+
+        auto runOnTargets = [dispatcher, appendTranscript](const std::vector<std::wstring>& targets, const std::wstring& cmd) {
+            if (targets.empty() || cmd.empty())
+            {
+                return;
+            }
+            std::wstring banner;
+            for (size_t i = 0; i < targets.size(); ++i)
+            {
+                if (i > 0) banner += L", ";
+                banner += targets[i];
+            }
+            appendTranscript(L">>> [" + banner + L"] $ " + cmd + L" ...");
+
+            std::thread([dispatcher, targets, cmd, appendTranscript]() {
+                std::vector<std::future<std::pair<std::wstring, PiosClusterHelper::PiosHttpResult>>> futs;
+                futs.reserve(targets.size());
+                for (const auto& ip : targets)
+                {
+                    futs.push_back(std::async(std::launch::async, [ip, cmd]() {
+                        return std::make_pair(ip, PiosClusterHelper::RunTerminalCommand(ip, cmd, 4000));
+                    }));
+                }
+                std::wstring out;
+                for (auto& f : futs)
+                {
+                    auto [ip, r] = f.get();
+                    if (!out.empty()) out += L"\n";
+                    if (!r.ok)
+                    {
+                        out += L"--- pios@" + ip + L"  [ERR: " + r.error + L"] ---";
+                        continue;
+                    }
+                    out += L"--- pios@" + ip + L"  [HTTP " + std::to_wstring(r.statusCode) +
+                           L" · " + std::to_wstring(r.latencyMs) + L"ms] ---\n";
+                    std::wstring body = GitHubCliHelper::detail::Utf8ToWide(r.bodyUtf8);
+                    while (!body.empty() && (body.back() == L'\r' || body.back() == L'\n'))
+                    {
+                        body.pop_back();
+                    }
+                    out += body.empty() ? L"(empty response)" : body;
+                }
+                dispatcher.RunAsync(CoreDispatcherPriority::Normal, [appendTranscript, out = std::move(out)]() {
+                    appendTranscript(out);
+                });
+            }).detach();
+        };
+
+        auto getSelectedTargets = [onlineIps, nodeCombo, allNodesIdx](bool forceAll) -> std::vector<std::wstring> {
+            if (forceAll || (onlineIps.size() > 1 && nodeCombo.SelectedIndex() == allNodesIdx))
+            {
+                return onlineIps;
+            }
+            const int idx = nodeCombo.SelectedIndex();
+            if (idx >= 0 && static_cast<size_t>(idx) < onlineIps.size())
+            {
+                return { onlineIps[static_cast<size_t>(idx)] };
+            }
+            if (!onlineIps.empty())
+            {
+                return { onlineIps.front() };
+            }
+            return {};
+        };
+
+        auto getSelectedPrimaryIp = [onlineIps, nodeCombo]() -> std::wstring {
+            const int idx = nodeCombo.SelectedIndex();
+            if (idx >= 0 && static_cast<size_t>(idx) < onlineIps.size())
+            {
+                return onlineIps[static_cast<size_t>(idx)];
+            }
+            return onlineIps.empty() ? std::wstring{} : onlineIps.front();
+        };
+
+        // Quick-command buttons (2 compact rows)
+        auto makeQuickRow = [&panel, getSelectedTargets, runOnTargets](std::initializer_list<const wchar_t*> cmds) {
+            auto row = WUX::Controls::StackPanel();
+            row.Orientation(WUX::Controls::Orientation::Horizontal);
+            row.Spacing(4);
+            for (const wchar_t* c : cmds)
+            {
+                auto b = WUX::Controls::Button();
+                b.Content(winrt::box_value(c));
+                b.FontFamily(WUX::Media::FontFamily{ L"Cascadia Mono, Consolas" });
+                b.FontSize(10.5);
+                b.Padding(WUX::ThicknessHelper::FromLengths(7, 2, 7, 2));
+                b.MinHeight(22);
+                std::wstring cmdStr(c);
+                b.Click([cmdStr, getSelectedTargets, runOnTargets](auto&&, auto&&) {
+                    runOnTargets(getSelectedTargets(false), cmdStr);
+                });
+                row.Children().Append(b);
+            }
+            panel.Children().Append(row);
+        };
+        makeQuickRow({ L"status", L"ps", L"services", L"nvme", L"pcie1", L"lzero" });
+        makeQuickRow({ L"netstat", L"walfs verify", L"bootctrl status", L"ls /", L"nic counters", L"help" });
+
+        // Command input row
+        auto cmdRow = WUX::Controls::Grid();
+        cmdRow.ColumnSpacing(6);
+        WUX::Controls::ColumnDefinition cInput, cRun, cRunAll, cClear;
+        cInput.Width(WUX::GridLengthHelper::FromValueAndType(1, WUX::GridUnitType::Star));
+        cRun.Width(WUX::GridLengthHelper::Auto());
+        cRunAll.Width(WUX::GridLengthHelper::Auto());
+        cClear.Width(WUX::GridLengthHelper::Auto());
+        cmdRow.ColumnDefinitions().Append(cInput);
+        cmdRow.ColumnDefinitions().Append(cRun);
+        cmdRow.ColumnDefinitions().Append(cRunAll);
+        cmdRow.ColumnDefinitions().Append(cClear);
+
+        auto cmdBox = WUX::Controls::TextBox();
+        cmdBox.PlaceholderText(L"Enter PIOS command (e.g. status, ps, pcie1, lzero, walfs verify)");
+        cmdBox.FontFamily(WUX::Media::FontFamily{ L"Cascadia Mono, Consolas" });
+        cmdBox.FontSize(11.5);
+        WUX::Controls::Grid::SetColumn(cmdBox, 0);
+        cmdRow.Children().Append(cmdBox);
+
+        auto runBtn = WUX::Controls::Button();
+        runBtn.Content(winrt::box_value(L"Run"));
+        runBtn.FontSize(11.5);
+        WUX::Controls::Grid::SetColumn(runBtn, 1);
+        cmdRow.Children().Append(runBtn);
+
+        auto runAllBtn = WUX::Controls::Button();
+        runAllBtn.Content(winrt::box_value(L"Run All"));
+        runAllBtn.FontSize(11.5);
+        runAllBtn.IsEnabled(onlineIps.size() > 1);
+        WUX::Controls::ToolTipService::SetToolTip(runAllBtn, winrt::box_value(L"Run command on all online PIOS nodes in parallel"));
+        WUX::Controls::Grid::SetColumn(runAllBtn, 2);
+        cmdRow.Children().Append(runAllBtn);
+
+        auto clearBtn = WUX::Controls::Button();
+        clearBtn.Content(winrt::box_value(L"Clear"));
+        clearBtn.FontSize(11.5);
+        WUX::Controls::Grid::SetColumn(clearBtn, 3);
+        cmdRow.Children().Append(clearBtn);
+
+        panel.Children().Append(cmdRow);
+        panel.Children().Append(respBorder);
+
+        auto submitCmd = [cmdBox, history, historyPos, getSelectedTargets, runOnTargets](bool forceAll) {
+            const std::wstring cmd{ cmdBox.Text() };
+            if (cmd.empty()) return;
+            if (history->empty() || history->back() != cmd)
+            {
+                history->push_back(cmd);
+            }
+            *historyPos = static_cast<int>(history->size());
+            cmdBox.Text(L"");
+            runOnTargets(getSelectedTargets(forceAll), cmd);
+        };
+
+        runBtn.Click([submitCmd](auto&&, auto&&) { submitCmd(false); });
+        runAllBtn.Click([submitCmd](auto&&, auto&&) { submitCmd(true); });
+        clearBtn.Click([transcript, respText](auto&&, auto&&) {
+            transcript->clear();
+            respText.Text(L"");
+        });
+        cmdBox.KeyDown([cmdBox, history, historyPos, submitCmd](auto&&, const WUX::Input::KeyRoutedEventArgs& e) {
+            if (e.Key() == Windows::System::VirtualKey::Enter)
+            {
+                submitCmd(false);
+                e.Handled(true);
+            }
+            else if (e.Key() == Windows::System::VirtualKey::Up && !history->empty())
+            {
+                if (*historyPos < 0 || *historyPos > static_cast<int>(history->size()))
+                {
+                    *historyPos = static_cast<int>(history->size());
+                }
+                if (*historyPos > 0)
+                {
+                    --(*historyPos);
+                    cmdBox.Text(winrt::hstring{ (*history)[static_cast<size_t>(*historyPos)] });
+                    cmdBox.SelectionStart(static_cast<int32_t>(cmdBox.Text().size()));
+                }
+                e.Handled(true);
+            }
+            else if (e.Key() == Windows::System::VirtualKey::Down && !history->empty())
+            {
+                if (*historyPos >= 0 && *historyPos + 1 < static_cast<int>(history->size()))
+                {
+                    ++(*historyPos);
+                    cmdBox.Text(winrt::hstring{ (*history)[static_cast<size_t>(*historyPos)] });
+                    cmdBox.SelectionStart(static_cast<int32_t>(cmdBox.Text().size()));
+                }
+                else
+                {
+                    *historyPos = static_cast<int>(history->size());
+                    cmdBox.Text(L"");
+                }
+                e.Handled(true);
+            }
+        });
+
+        const std::wstring title = initialIp.empty() ? L"PIOS Cluster Terminal" : (L"PIOS Terminal: " + initialIp);
+        _ShowModalOverlay(
+            winrt::hstring{ title },
+            panel,
+            L"Open Dashboard (Tab)",
+            [weakThis, getSelectedPrimaryIp]() {
+                const auto ip = getSelectedPrimaryIp();
+                if (auto p = weakThis.get(); p && !ip.empty())
+                {
+                    p->_CreateWebViewTab(winrt::hstring{ L"http://" + ip + L"/" }, winrt::hstring{ L"PIOS " + ip });
+                }
+            },
+            L"Inspect / API",
+            [weakThis, getSelectedPrimaryIp]() {
+                const auto ip = getSelectedPrimaryIp();
+                auto p = weakThis.get();
+                if (!p || ip.empty()) return;
+                for (const auto& n : p->_piosNodes)
+                {
+                    if (n.ip == ip)
+                    {
+                        p->_ShowPiosNodeInspectorOverlay(n);
+                        return;
+                    }
+                }
+                PiosClusterHelper::PiosNodeInfo stub;
+                stub.ip = ip;
+                p->_ShowPiosNodeInspectorOverlay(stub);
+            },
+            L"Close",
+            cmdBox);
+
+        if (!onlineIps.empty())
+        {
+            runOnTargets(getSelectedTargets(false), L"status");
+        }
+        else
+        {
+            appendTranscript(L"No online PIOS nodes detected yet. Click Refresh in the PIOS sidebar to scan 192.168.0.200–210.");
+        }
+    }
+
+    // ─── Quick-Prompt Keystroke Injection Bar ───────────────────────────────
+    namespace
+    {
+        std::filesystem::path getQuickPromptsConfigPath()
+        {
+            try
+            {
+                const auto localFolder = Windows::Storage::ApplicationData::Current().LocalFolder().Path();
+                return std::filesystem::path{ std::wstring_view{ localFolder } } / L"quick-prompts.cfg";
+            }
+            catch (...)
+            {
+                wchar_t* localAppData = nullptr;
+                size_t len = 0;
+                if (_wdupenv_s(&localAppData, &len, L"LOCALAPPDATA") == 0 && localAppData)
+                {
+                    std::filesystem::path p = std::filesystem::path(localAppData) / L"TabbedTerminal" / L"quick-prompts.cfg";
+                    std::free(localAppData);
+                    return p;
+                }
+                return {};
+            }
+        }
+    }
+
+    void TerminalPage::_LoadQuickPrompts()
+    {
+        _quickPrompts.clear();
+        try
+        {
+            const auto path = getQuickPromptsConfigPath();
+            if (!path.empty() && std::filesystem::exists(path))
+            {
+                std::wifstream in(path);
+                std::wstring line;
+                while (std::getline(in, line))
+                {
+                    if (!line.empty() && line.back() == L'\r') line.pop_back();
+                    const auto tabPos = line.find(L'\t');
+                    if (tabPos == std::wstring::npos) continue;
+                    const auto lbl = unescapeTemplateValue(line.substr(0, tabPos));
+                    const auto txt = unescapeTemplateValue(line.substr(tabPos + 1));
+                    if (!lbl.empty() && !txt.empty())
+                    {
+                        _quickPrompts.push_back(QuickPromptItem{ lbl, txt });
+                    }
+                }
+            }
+        }
+        catch (...) {}
+
+        if (_quickPrompts.empty())
+        {
+            _quickPrompts = {
+                { L"Status", L"How is that progressing? give me details" },
+                { L"ETA", L"How long left to completion?" },
+                { L"Unblock", L"What decisions do you need made to continue?" },
+                { L"Commit and cleanup", L"Please commit your work to a PR on main, update the issue with your status, then clean up the old worktree and exit" }
+            };
+        }
+    }
+
+    void TerminalPage::_SaveQuickPrompts() const
+    {
+        try
+        {
+            const auto path = getQuickPromptsConfigPath();
+            if (path.empty()) return;
+            std::error_code ec;
+            std::filesystem::create_directories(path.parent_path(), ec);
+            std::wofstream out(path, std::ios::trunc);
+            if (!out.is_open()) return;
+            for (const auto& item : _quickPrompts)
+            {
+                out << escapeTemplateValue(item.label) << L"\t" << escapeTemplateValue(item.text) << L"\n";
+            }
+        }
+        catch (...) {}
+    }
+
+    void TerminalPage::_InjectQuickPrompt(const std::wstring& text)
+    {
+        auto control = _GetActiveControl();
+        if (!control)
+        {
+            return;
+        }
+        control.SendInput(winrt::hstring{ text });
+
+        // Send CR after a short delay so TUI agents treat it as Enter rather than inline paste
+        auto timer = WUX::DispatcherTimer();
+        timer.Interval(std::chrono::milliseconds(60));
+        timer.Tick([timer, control](auto&&, auto&&) {
+            timer.Stop();
+            try
+            {
+                control.SendInput(L"\r");
+            }
+            catch (...) {}
+        });
+        timer.Start();
+
+        _FocusCurrentTab(false);
+    }
+
+    void TerminalPage::_RebuildQuickPromptBar()
+    {
+        auto panel = this->QuickPromptButtonsPanel();
+        if (!panel)
+        {
+            return;
+        }
+        panel.Children().Clear();
+
+        auto weakThis = get_weak();
+        for (size_t i = 0; i < _quickPrompts.size(); ++i)
+        {
+            const auto item = _quickPrompts[i];
+            auto btn = WUX::Controls::Button();
+            btn.Content(winrt::box_value(winrt::hstring{ item.label }));
+            btn.Padding(WUX::ThicknessHelper::FromLengths(8, 3, 8, 3));
+            btn.MinHeight(24);
+            btn.FontSize(11);
+            WUX::Controls::ToolTipService::SetToolTip(btn, winrt::box_value(winrt::hstring{ item.text }));
+
+            btn.Click([weakThis, text = item.text](auto&&, auto&&) {
+                if (auto p = weakThis.get())
+                {
+                    p->_InjectQuickPrompt(text);
+                }
+            });
+
+            auto menu = WUX::Controls::MenuFlyout();
+            auto addMi = [&menu](const wchar_t* label, const wchar_t* glyph, std::function<void()> fn) {
+                auto mi = WUX::Controls::MenuFlyoutItem();
+                mi.Text(label);
+                WUX::Controls::FontIcon ic;
+                ic.FontFamily(WUX::Media::FontFamily{ L"Segoe Fluent Icons, Segoe MDL2 Assets" });
+                ic.Glyph(glyph);
+                mi.Icon(ic);
+                mi.Click([fn = std::move(fn)](auto&&, auto&&) { fn(); });
+                menu.Items().Append(mi);
+            };
+            addMi(L"Send Now", L"\xE724", [weakThis, text = item.text]() {
+                if (auto p = weakThis.get()) p->_InjectQuickPrompt(text);
+            });
+            addMi(L"Edit...", L"\xE70F", [weakThis, i]() {
+                if (auto p = weakThis.get()) p->_ShowQuickPromptEditorOverlay(i);
+            });
+            if (i > 0)
+            {
+                addMi(L"Move Left", L"\xE72B", [weakThis, i]() {
+                    if (auto p = weakThis.get(); p && i < p->_quickPrompts.size())
+                    {
+                        std::swap(p->_quickPrompts[i], p->_quickPrompts[i - 1]);
+                        p->_SaveQuickPrompts();
+                        p->_RebuildQuickPromptBar();
+                    }
+                });
+            }
+            if (i + 1 < _quickPrompts.size())
+            {
+                addMi(L"Move Right", L"\xE72A", [weakThis, i]() {
+                    if (auto p = weakThis.get(); p && i + 1 < p->_quickPrompts.size())
+                    {
+                        std::swap(p->_quickPrompts[i], p->_quickPrompts[i + 1]);
+                        p->_SaveQuickPrompts();
+                        p->_RebuildQuickPromptBar();
+                    }
+                });
+            }
+            menu.Items().Append(WUX::Controls::MenuFlyoutSeparator());
+            addMi(L"Delete", L"\xE74D", [weakThis, i]() {
+                if (auto p = weakThis.get(); p && i < p->_quickPrompts.size())
+                {
+                    p->_quickPrompts.erase(p->_quickPrompts.begin() + static_cast<ptrdiff_t>(i));
+                    p->_SaveQuickPrompts();
+                    p->_RebuildQuickPromptBar();
+                }
+            });
+            addMi(L"Reset to Defaults", L"\xE72C", [weakThis]() {
+                if (auto p = weakThis.get())
+                {
+                    p->_quickPrompts = {
+                        { L"Status", L"How is that progressing? give me details" },
+                        { L"ETA", L"How long left to completion?" },
+                        { L"Unblock", L"What decisions do you need made to continue?" },
+                        { L"Commit and cleanup", L"Please commit your work to a PR on main, update the issue with your status, then clean up the old worktree and exit" }
+                    };
+                    p->_SaveQuickPrompts();
+                    p->_RebuildQuickPromptBar();
+                }
+            });
+
+            btn.ContextFlyout(menu);
+            panel.Children().Append(btn);
+        }
+    }
+
+    void TerminalPage::_OnAddQuickPromptClick(const IInspectable& /*sender*/, const WUX::RoutedEventArgs& /*eventArgs*/)
+    {
+        _ShowQuickPromptEditorOverlay(std::nullopt);
+    }
+
+    void TerminalPage::_ShowQuickPromptEditorOverlay(std::optional<size_t> editIndex)
+    {
+        auto weakThis = get_weak();
+        Dispatcher().RunAsync(CoreDispatcherPriority::Normal, [weakThis, editIndex]() {
+            auto page = weakThis.get();
+            if (!page) return;
+
+            std::wstring initLabel;
+            std::wstring initText;
+            if (editIndex && *editIndex < page->_quickPrompts.size())
+            {
+                initLabel = page->_quickPrompts[*editIndex].label;
+                initText = page->_quickPrompts[*editIndex].text;
+            }
+
+            auto panel = WUX::Controls::StackPanel();
+            panel.Spacing(8);
+            panel.MinWidth(480);
+
+            auto lLbl = WUX::Controls::TextBlock();
+            lLbl.Text(L"Button Label:");
+            panel.Children().Append(lLbl);
+
+            auto labelBox = WUX::Controls::TextBox();
+            labelBox.PlaceholderText(L"e.g. Run Tests");
+            labelBox.Text(winrt::hstring{ initLabel });
+            panel.Children().Append(labelBox);
+
+            auto tLbl = WUX::Controls::TextBlock();
+            tLbl.Text(L"Prompt Text (sent to active agent with Enter):");
+            panel.Children().Append(tLbl);
+
+            auto textBox = WUX::Controls::TextBox();
+            textBox.AcceptsReturn(true);
+            textBox.TextWrapping(WUX::TextWrapping::Wrap);
+            textBox.MinHeight(90);
+            textBox.MaxHeight(200);
+            textBox.PlaceholderText(L"Enter the text to inject into the active console...");
+            textBox.Text(winrt::hstring{ initText });
+            panel.Children().Append(textBox);
+
+            auto onSave = [weakThis, editIndex, labelBox, textBox]() {
+                auto p = weakThis.get();
+                if (!p) return;
+                const std::wstring lbl{ labelBox.Text() };
+                const std::wstring txt{ textBox.Text() };
+                if (lbl.empty() || txt.empty()) return;
+
+                if (editIndex && *editIndex < p->_quickPrompts.size())
+                {
+                    p->_quickPrompts[*editIndex] = QuickPromptItem{ lbl, txt };
+                }
+                else
+                {
+                    p->_quickPrompts.push_back(QuickPromptItem{ lbl, txt });
+                }
+                p->_SaveQuickPrompts();
+                p->_RebuildQuickPromptBar();
+            };
+
+            page->_ShowModalOverlay(editIndex ? L"Edit Quick Prompt" : L"Add Quick Prompt",
+                                    panel,
+                                    L"Save",
+                                    onSave,
+                                    L"",
+                                    nullptr,
+                                    L"Cancel",
+                                    labelBox);
+        });
+    }
+
+    void TerminalPage::_InitGitHubSidebar()
+    {
+        if (!_ghRepos.empty())
+        {
+            return;
+        }
+        _initializingGitHubControls = true;
+        _ghRepos = GitHubCliHelper::DetectSourceGitHubRepos(L"C:\\source");
+        if (auto repoCombo = this->GitHubRepoCombo())
+        {
+            repoCombo.Items().Clear();
+            int32_t defaultIdx = 0;
+            for (size_t i = 0; i < _ghRepos.size(); ++i)
+            {
+                const auto& r = _ghRepos[i];
+                repoCombo.Items().Append(winrt::box_value(winrt::hstring{ r.slug }));
+                if (toLowerSidebar(r.slug) == toLowerSidebar(_ghSelectedRepo))
+                {
+                    defaultIdx = gsl::narrow_cast<int32_t>(i);
+                }
+            }
+            if (!_ghRepos.empty())
+            {
+                repoCombo.SelectedIndex(defaultIdx);
+                _ghSelectedRepo = _ghRepos[static_cast<size_t>(defaultIdx)].slug;
+            }
+        }
+        if (auto stateCombo = this->GitHubStateCombo())
+        {
+            stateCombo.SelectedIndex(0);
+            _ghSelectedState = L"open";
+        }
+        _initializingGitHubControls = false;
+    }
+
+    void TerminalPage::_OnGitHubRepoChanged(const IInspectable& /*sender*/, const WUX::Controls::SelectionChangedEventArgs& /*args*/)
+    {
+        if (_initializingGitHubControls)
+        {
+            return;
+        }
+        if (auto repoCombo = this->GitHubRepoCombo())
+        {
+            const int idx = repoCombo.SelectedIndex();
+            if (idx >= 0 && static_cast<size_t>(idx) < _ghRepos.size())
+            {
+                _ghSelectedRepo = _ghRepos[static_cast<size_t>(idx)].slug;
+                _RefreshGitHubTree();
+            }
+        }
+    }
+
+    void TerminalPage::_OnGitHubStateChanged(const IInspectable& /*sender*/, const WUX::Controls::SelectionChangedEventArgs& /*args*/)
+    {
+        if (_initializingGitHubControls)
+        {
+            return;
+        }
+        if (auto stateCombo = this->GitHubStateCombo())
+        {
+            const int idx = stateCombo.SelectedIndex();
+            if (idx == 0) _ghSelectedState = L"open";
+            else if (idx == 1) _ghSelectedState = L"all";
+            else if (idx == 2) _ghSelectedState = L"closed";
+            _RefreshGitHubTree();
+        }
+    }
+
+    void TerminalPage::_OnGitHubSearchChanged(const IInspectable& /*sender*/, const WUX::Controls::TextChangedEventArgs& /*args*/)
+    {
+        _RebuildGitHubTreeUI();
+    }
+
+    void TerminalPage::_OnGitHubRefreshClick(const IInspectable& /*sender*/, const WUX::RoutedEventArgs& /*eventArgs*/)
+    {
+        _InitGitHubSidebar();
+        _RefreshGitHubTree();
+    }
+
+    void TerminalPage::_OnGitHubNewIssueClick(const IInspectable& /*sender*/, const WUX::RoutedEventArgs& /*eventArgs*/)
+    {
+        _InitGitHubSidebar();
+        _ShowGitHubNewIssueOverlay();
+    }
+
+    void TerminalPage::_RefreshGitHubTree()
+    {
+        _ghHasLoadedOnce = true;
+        const uint64_t gen = ++_ghLoadGeneration;
+        const std::wstring repo = _ghSelectedRepo.empty() ? L"WillEastbury/SmoofOS" : _ghSelectedRepo;
+        const std::wstring state = _ghSelectedState.empty() ? L"open" : _ghSelectedState;
+
+        if (auto ring = this->GitHubLoadingRing())
+        {
+            ring.IsActive(true);
+            ring.Visibility(WUX::Visibility::Visible);
+        }
+        if (auto status = this->GitHubStatusText())
+        {
+            status.Text(winrt::hstring{ L"Loading " + repo + L" via gh..." });
+        }
+
+        auto weakThis = get_weak();
+        auto dispatcher = Dispatcher();
+        std::thread([weakThis, dispatcher, gen, repo, state]() {
+            std::vector<GitHubCliHelper::GhItem> prs;
+            std::vector<GitHubCliHelper::GhItem> issues;
+            std::wstring prErr;
+            std::wstring issueErr;
+            const bool prOk = GitHubCliHelper::ListPullRequests(repo, state, 50, prs, prErr);
+            const bool issueOk = GitHubCliHelper::ListIssues(repo, state, 50, issues, issueErr);
+
+            dispatcher.RunAsync(CoreDispatcherPriority::Normal,
+                [weakThis, gen, repo, state, prOk, issueOk, prs = std::move(prs), issues = std::move(issues), prErr = std::move(prErr), issueErr = std::move(issueErr)]() mutable {
+                    auto page = weakThis.get();
+                    if (!page || page->_ghLoadGeneration != gen)
+                    {
+                        return;
+                    }
+                    if (auto ring = page->GitHubLoadingRing())
+                    {
+                        ring.IsActive(false);
+                        ring.Visibility(WUX::Visibility::Collapsed);
+                    }
+                    if (prOk)
+                    {
+                        page->_ghPrs = std::move(prs);
+                    }
+                    if (issueOk)
+                    {
+                        page->_ghIssues = std::move(issues);
+                    }
+                    if (state == L"open" && (prOk || issueOk))
+                    {
+                        auto& cache = page->_ghOpenCache[toLowerSidebar(repo)];
+                        if (prOk)
+                        {
+                            cache.openPrs.clear();
+                            for (const auto& pr : page->_ghPrs)
+                            {
+                                cache.openPrs[pr.number] = pr;
+                            }
+                        }
+                        if (issueOk)
+                        {
+                            cache.openIssues.clear();
+                            for (const auto& iss : page->_ghIssues)
+                            {
+                                cache.openIssues[iss.number] = iss;
+                            }
+                        }
+                        cache.loaded = true;
+                        cache.lastLoadedEpoch = static_cast<int64_t>(std::time(nullptr));
+                        page->_RebuildVerticalTabSidebar();
+                    }
+                    if (auto status = page->GitHubStatusText())
+                    {
+                        if (!prOk || !issueOk)
+                        {
+                            const std::wstring& firstErr = !prOk ? prErr : issueErr;
+                            status.Text(winrt::hstring{ L"Error: " + firstErr });
+                        }
+                        else
+                        {
+                            status.Text(winrt::hstring{
+                                std::to_wstring(page->_ghPrs.size()) + L" PRs · " +
+                                std::to_wstring(page->_ghIssues.size()) + L" Issues" });
+                        }
+                    }
+                    page->_RebuildGitHubTreeUI();
+                });
+        }).detach();
+    }
+
+    void TerminalPage::_EnsureOpenGitHubCacheForRepo(const std::wstring& repoSlug, bool forceRefresh)
+    {
+        const std::wstring slug = repoSlug.empty() ? L"WillEastbury/SmoofOS" : repoSlug;
+        const std::wstring key = toLowerSidebar(slug);
+        auto& cache = _ghOpenCache[key];
+        const int64_t now = static_cast<int64_t>(std::time(nullptr));
+        if (cache.loading)
+        {
+            return;
+        }
+        if (cache.loaded && !forceRefresh && (now - cache.lastLoadedEpoch) < 120)
+        {
+            return;
+        }
+        cache.loading = true;
+
+        auto weakThis = get_weak();
+        auto dispatcher = Dispatcher();
+        std::thread([weakThis, dispatcher, slug, key]() {
+            std::vector<GitHubCliHelper::GhItem> prs;
+            std::vector<GitHubCliHelper::GhItem> issues;
+            std::wstring prErr;
+            std::wstring issueErr;
+            const bool prOk = GitHubCliHelper::ListPullRequests(slug, L"open", 200, prs, prErr);
+            const bool issueOk = GitHubCliHelper::ListIssues(slug, L"open", 200, issues, issueErr);
+
+            dispatcher.RunAsync(CoreDispatcherPriority::Low,
+                [weakThis, key, prOk, issueOk, prs = std::move(prs), issues = std::move(issues)]() mutable {
+                    auto page = weakThis.get();
+                    if (!page) return;
+                    auto& c = page->_ghOpenCache[key];
+                    c.loading = false;
+                    if (prOk)
+                    {
+                        c.openPrs.clear();
+                        for (auto& pr : prs)
+                        {
+                            c.openPrs[pr.number] = std::move(pr);
+                        }
+                    }
+                    if (issueOk)
+                    {
+                        c.openIssues.clear();
+                        for (auto& iss : issues)
+                        {
+                            c.openIssues[iss.number] = std::move(iss);
+                        }
+                    }
+                    c.loaded = (prOk || issueOk);
+                    c.lastLoadedEpoch = static_cast<int64_t>(std::time(nullptr));
+                    page->_RebuildVerticalTabSidebar();
+                });
+        }).detach();
+    }
+
+    void TerminalPage::_CollectOpenRefsForTab(const winrt::com_ptr<Tab>& tabPtr,
+                                              std::vector<GitHubCliHelper::GhItem>& outOpenPrs,
+                                              std::vector<GitHubCliHelper::GhItem>& outOpenIssues)
+    {
+        outOpenPrs.clear();
+        outOpenIssues.clear();
+        if (!tabPtr)
+        {
+            return;
+        }
+        const auto refs = tabPtr->GetCapturedGitHubRefs();
+        if (refs.empty())
+        {
+            return;
+        }
+
+        const std::wstring tabRepoLow = toLowerSidebar(tabPtr->GetLiveRepoSlug());
+        std::unordered_set<int> seenPr;
+        std::unordered_set<int> seenIssue;
+        for (const auto& r : refs)
+        {
+            if (!tabRepoLow.empty() && !r.isExplicitRepo && toLowerSidebar(r.repoSlug) != tabRepoLow)
+            {
+                continue;
+            }
+            const std::wstring slug = r.repoSlug.empty() ? L"WillEastbury/SmoofOS" : r.repoSlug;
+            const std::wstring key = toLowerSidebar(slug);
+            const auto it = _ghOpenCache.find(key);
+            if (it == _ghOpenCache.end() || !it->second.loaded)
+            {
+                _EnsureOpenGitHubCacheForRepo(slug);
+                continue;
+            }
+            const auto& cache = it->second;
+            if (const auto prIt = cache.openPrs.find(r.number); prIt != cache.openPrs.end())
+            {
+                if (seenPr.insert(r.number).second)
+                {
+                    outOpenPrs.push_back(prIt->second);
+                }
+            }
+            else if (const auto issIt = cache.openIssues.find(r.number); issIt != cache.openIssues.end())
+            {
+                if (seenIssue.insert(r.number).second)
+                {
+                    outOpenIssues.push_back(issIt->second);
+                }
+            }
+        }
+    }
+
+    void TerminalPage::_RebuildGitHubTreeUI()
+    {
+        auto listView = this->GitHubTreeListView();
+        if (!listView)
+        {
+            return;
+        }
+        auto lvItems = listView.Items();
+        lvItems.Clear();
+
+        std::wstring query;
+        if (auto sb = this->GitHubSearchBox())
+        {
+            query = toLowerSidebar(sb.Text());
+        }
+
+        auto matchesQuery = [&query](const GitHubCliHelper::GhItem& item) {
+            if (query.empty())
+            {
+                return true;
+            }
+            const std::wstring numStr = L"#" + std::to_wstring(item.number);
+            if (numStr.find(query) != std::wstring::npos ||
+                std::to_wstring(item.number).find(query) != std::wstring::npos ||
+                toLowerSidebar(item.title).find(query) != std::wstring::npos ||
+                toLowerSidebar(item.headRefName).find(query) != std::wstring::npos ||
+                toLowerSidebar(item.author).find(query) != std::wstring::npos)
+            {
+                return true;
+            }
+            for (const auto& lbl : item.labels)
+            {
+                if (toLowerSidebar(lbl.name).find(query) != std::wstring::npos)
+                {
+                    return true;
+                }
+            }
+            return false;
+        };
+
+        std::vector<const GitHubCliHelper::GhItem*> filteredPrs;
+        for (const auto& pr : _ghPrs)
+        {
+            if (matchesQuery(pr)) filteredPrs.push_back(&pr);
+        }
+        std::vector<const GitHubCliHelper::GhItem*> filteredIssues;
+        for (const auto& issue : _ghIssues)
+        {
+            if (matchesQuery(issue)) filteredIssues.push_back(&issue);
+        }
+
+        auto weakThis = get_weak();
+
+        auto makeSectionHeader = [weakThis](const wchar_t* title,
+                                            size_t count,
+                                            bool expanded,
+                                            Windows::UI::Color accent,
+                                            const wchar_t* glyph,
+                                            bool isPrSection) {
+            auto hdr = WUX::Controls::Grid();
+            hdr.Padding(WUX::ThicknessHelper::FromLengths(4, 4, 4, 4));
+            hdr.CornerRadius(WUX::CornerRadiusHelper::FromUniformRadius(4));
+            hdr.Background(WUX::Media::SolidColorBrush{ Windows::UI::ColorHelper::FromArgb(26, 255, 255, 255) });
+
+            WUX::Controls::ColumnDefinition cChev, cBar, cIcon, cTitle, cChat, cCount;
+            cChev.Width(WUX::GridLengthHelper::Auto());
+            cBar.Width(WUX::GridLengthHelper::Auto());
+            cIcon.Width(WUX::GridLengthHelper::Auto());
+            cTitle.Width(WUX::GridLengthHelper::FromValueAndType(1, WUX::GridUnitType::Star));
+            cChat.Width(WUX::GridLengthHelper::Auto());
+            cCount.Width(WUX::GridLengthHelper::Auto());
+            hdr.ColumnDefinitions().Append(cChev);
+            hdr.ColumnDefinitions().Append(cBar);
+            hdr.ColumnDefinitions().Append(cIcon);
+            hdr.ColumnDefinitions().Append(cTitle);
+            hdr.ColumnDefinitions().Append(cChat);
+            hdr.ColumnDefinitions().Append(cCount);
+
+            WUX::Controls::FontIcon chev;
+            chev.FontFamily(WUX::Media::FontFamily{ L"Segoe Fluent Icons, Segoe MDL2 Assets" });
+            chev.Glyph(expanded ? L"\xE70D" : L"\xE76C");
+            chev.FontSize(9.5);
+            chev.Margin(WUX::ThicknessHelper::FromLengths(0, 0, 5, 0));
+            chev.VerticalAlignment(WUX::VerticalAlignment::Center);
+            WUX::Controls::Grid::SetColumn(chev, 0);
+            hdr.Children().Append(chev);
+
+            auto bar = WUX::Controls::Border();
+            bar.Width(3);
+            bar.Height(14);
+            bar.CornerRadius(WUX::CornerRadiusHelper::FromUniformRadius(1.5));
+            bar.Margin(WUX::ThicknessHelper::FromLengths(0, 0, 5, 0));
+            bar.Background(WUX::Media::SolidColorBrush{ accent });
+            bar.VerticalAlignment(WUX::VerticalAlignment::Center);
+            WUX::Controls::Grid::SetColumn(bar, 1);
+            hdr.Children().Append(bar);
+
+            WUX::Controls::FontIcon icon;
+            icon.FontFamily(WUX::Media::FontFamily{ L"Segoe Fluent Icons, Segoe MDL2 Assets" });
+            icon.Glyph(glyph);
+            icon.FontSize(11);
+            icon.Foreground(WUX::Media::SolidColorBrush{ accent });
+            icon.Margin(WUX::ThicknessHelper::FromLengths(0, 0, 5, 0));
+            icon.VerticalAlignment(WUX::VerticalAlignment::Center);
+            WUX::Controls::Grid::SetColumn(icon, 2);
+            hdr.Children().Append(icon);
+
+            auto t = WUX::Controls::TextBlock();
+            t.Text(title);
+            t.FontSize(11.5);
+            t.FontWeight(Windows::UI::Text::FontWeights::SemiBold());
+            t.VerticalAlignment(WUX::VerticalAlignment::Center);
+            WUX::Controls::Grid::SetColumn(t, 3);
+            hdr.Children().Append(t);
+
+            auto chatHdrBtn = makeCompactGhBtn(L"\xE8BD",
+                                               isPrSection ? L"Chat about unmerged PRs" : L"Chat about all open issues",
+                                               Windows::UI::ColorHelper::FromArgb(255, 16, 163, 127));
+            chatHdrBtn.Margin(WUX::ThicknessHelper::FromLengths(0, 0, 4, 0));
+            chatHdrBtn.Click([weakThis, isPrSection](auto&&, auto&&) {
+                if (auto p = weakThis.get())
+                {
+                    if (isPrSection)
+                    {
+                        p->_ChatAboutUnmergedPrs();
+                    }
+                    else
+                    {
+                        p->_ChatAboutAllOpenIssues();
+                    }
+                }
+            });
+            WUX::Controls::Grid::SetColumn(chatHdrBtn, 4);
+            hdr.Children().Append(chatHdrBtn);
+
+            auto badge = WUX::Controls::Border();
+            badge.CornerRadius(WUX::CornerRadiusHelper::FromUniformRadius(8));
+            badge.Padding(WUX::ThicknessHelper::FromLengths(6, 0, 6, 1));
+            badge.Background(WUX::Media::SolidColorBrush{ Windows::UI::ColorHelper::FromArgb(55, accent.R, accent.G, accent.B) });
+            badge.VerticalAlignment(WUX::VerticalAlignment::Center);
+            auto cnt = WUX::Controls::TextBlock();
+            cnt.Text(winrt::to_hstring(count));
+            cnt.FontSize(10);
+            cnt.FontWeight(Windows::UI::Text::FontWeights::SemiBold());
+            badge.Child(cnt);
+            WUX::Controls::Grid::SetColumn(badge, 5);
+            hdr.Children().Append(badge);
+
+            auto hdrMenu = WUX::Controls::MenuFlyout();
+            auto chatHdrMi = WUX::Controls::MenuFlyoutItem();
+            chatHdrMi.Text(isPrSection ? L"Chat about unmerged PRs" : L"Chat about all open issues");
+            WUX::Controls::FontIcon chatHdrIc;
+            chatHdrIc.FontFamily(WUX::Media::FontFamily{ L"Segoe Fluent Icons, Segoe MDL2 Assets" });
+            chatHdrIc.Glyph(L"\xE8BD");
+            chatHdrMi.Icon(chatHdrIc);
+            chatHdrMi.Click([weakThis, isPrSection](auto&&, auto&&) {
+                if (auto p = weakThis.get())
+                {
+                    if (isPrSection) p->_ChatAboutUnmergedPrs();
+                    else p->_ChatAboutAllOpenIssues();
+                }
+            });
+            hdrMenu.Items().Append(chatHdrMi);
+            hdr.ContextFlyout(hdrMenu);
+
+            hdr.Tapped([weakThis, isPrSection](auto&&, auto&&) {
+                if (auto p = weakThis.get())
+                {
+                    if (isPrSection)
+                    {
+                        p->_ghPrsExpanded = !p->_ghPrsExpanded;
+                    }
+                    else
+                    {
+                        p->_ghIssuesExpanded = !p->_ghIssuesExpanded;
+                    }
+                    p->_RebuildGitHubTreeUI();
+                }
+            });
+            return hdr;
+        };
+
+        auto makeItemRow = [weakThis](const GitHubCliHelper::GhItem& itemCopy) {
+            const auto stateColor = getGhStateColor(itemCopy);
+            const auto stLower = toLowerSidebar(itemCopy.state);
+            const bool isOpen = (stLower == L"open");
+
+            auto row = WUX::Controls::Grid();
+            row.Padding(WUX::ThicknessHelper::FromLengths(10, 3, 2, 3));
+            row.CornerRadius(WUX::CornerRadiusHelper::FromUniformRadius(4));
+            row.Background(WUX::Media::SolidColorBrush{ Windows::UI::ColorHelper::FromArgb(12, 255, 255, 255) });
+
+            WUX::Controls::ColumnDefinition cBar, cBody;
+            cBar.Width(WUX::GridLengthHelper::Auto());
+            cBody.Width(WUX::GridLengthHelper::FromValueAndType(1, WUX::GridUnitType::Star));
+            row.ColumnDefinitions().Append(cBar);
+            row.ColumnDefinitions().Append(cBody);
+
+            auto accentBar = WUX::Controls::Border();
+            accentBar.Width(3);
+            accentBar.CornerRadius(WUX::CornerRadiusHelper::FromUniformRadius(1.5));
+            accentBar.Margin(WUX::ThicknessHelper::FromLengths(0, 1, 6, 1));
+            accentBar.Background(WUX::Media::SolidColorBrush{ stateColor });
+            WUX::Controls::Grid::SetColumn(accentBar, 0);
+            row.Children().Append(accentBar);
+
+            auto body = WUX::Controls::StackPanel();
+            body.Spacing(2);
+            WUX::Controls::Grid::SetColumn(body, 1);
+
+            // Line 1 (clickable to inspect details): [#num] Title
+            auto line1 = WUX::Controls::Grid();
+            WUX::Controls::ColumnDefinition l1Num, l1Title;
+            l1Num.Width(WUX::GridLengthHelper::Auto());
+            l1Title.Width(WUX::GridLengthHelper::FromValueAndType(1, WUX::GridUnitType::Star));
+            line1.ColumnDefinitions().Append(l1Num);
+            line1.ColumnDefinitions().Append(l1Title);
+
+            auto numBadge = WUX::Controls::Border();
+            numBadge.CornerRadius(WUX::CornerRadiusHelper::FromUniformRadius(3));
+            numBadge.Padding(WUX::ThicknessHelper::FromLengths(4, 0, 4, 1));
+            numBadge.Margin(WUX::ThicknessHelper::FromLengths(0, 0, 5, 0));
+            numBadge.Background(WUX::Media::SolidColorBrush{ Windows::UI::ColorHelper::FromArgb(52, stateColor.R, stateColor.G, stateColor.B) });
+            numBadge.VerticalAlignment(WUX::VerticalAlignment::Center);
+            auto numText = WUX::Controls::TextBlock();
+            numText.Text(winrt::hstring{ (itemCopy.isDraft && isOpen) ? (L"DRAFT #" + std::to_wstring(itemCopy.number)) : (L"#" + std::to_wstring(itemCopy.number)) });
+            numText.FontSize(9.5);
+            numText.FontWeight(Windows::UI::Text::FontWeights::SemiBold());
+            numBadge.Child(numText);
+            WUX::Controls::Grid::SetColumn(numBadge, 0);
+            line1.Children().Append(numBadge);
+
+            auto titleText = WUX::Controls::TextBlock();
+            titleText.Text(winrt::hstring{ itemCopy.title });
+            titleText.FontSize(11.5);
+            titleText.TextTrimming(WUX::TextTrimming::CharacterEllipsis);
+            titleText.MaxLines(1);
+            titleText.VerticalAlignment(WUX::VerticalAlignment::Center);
+            WUX::Controls::Grid::SetColumn(titleText, 1);
+            line1.Children().Append(titleText);
+
+            line1.Background(WUX::Media::SolidColorBrush{ Windows::UI::ColorHelper::FromArgb(1, 0, 0, 0) });
+            line1.Tapped([weakThis, itemCopy](auto&&, auto&&) {
+                if (auto p = weakThis.get())
+                {
+                    p->_ShowGitHubItemDetailOverlay(itemCopy);
+                }
+            });
+            body.Children().Append(line1);
+
+            // Line 2: branch / labels (*) | inline action buttons (Auto)
+            auto line2 = WUX::Controls::Grid();
+            WUX::Controls::ColumnDefinition l2Info, l2Btns;
+            l2Info.Width(WUX::GridLengthHelper::FromValueAndType(1, WUX::GridUnitType::Star));
+            l2Btns.Width(WUX::GridLengthHelper::Auto());
+            line2.ColumnDefinitions().Append(l2Info);
+            line2.ColumnDefinitions().Append(l2Btns);
+
+            auto metaPanel = WUX::Controls::StackPanel();
+            metaPanel.Orientation(WUX::Controls::Orientation::Horizontal);
+            metaPanel.Spacing(4);
+            metaPanel.VerticalAlignment(WUX::VerticalAlignment::Center);
+
+            if (itemCopy.isPr && !itemCopy.headRefName.empty())
+            {
+                auto brText = WUX::Controls::TextBlock();
+                brText.Text(winrt::hstring{ itemCopy.headRefName });
+                brText.FontSize(10);
+                brText.Opacity(0.68);
+                brText.TextTrimming(WUX::TextTrimming::CharacterEllipsis);
+                brText.MaxWidth(110);
+                brText.VerticalAlignment(WUX::VerticalAlignment::Center);
+                metaPanel.Children().Append(brText);
+            }
+            const size_t maxLabels = (std::min)(itemCopy.labels.size(), static_cast<size_t>(2));
+            for (size_t i = 0; i < maxLabels; ++i)
+            {
+                const auto& lbl = itemCopy.labels[i];
+                const auto lc = parseHexColorOrDefault(lbl.colorHex, Windows::UI::ColorHelper::FromArgb(255, 100, 116, 139));
+                auto lb = WUX::Controls::Border();
+                lb.CornerRadius(WUX::CornerRadiusHelper::FromUniformRadius(3));
+                lb.Padding(WUX::ThicknessHelper::FromLengths(4, 0, 4, 1));
+                lb.Background(WUX::Media::SolidColorBrush{ Windows::UI::ColorHelper::FromArgb(56, lc.R, lc.G, lc.B) });
+                auto lt = WUX::Controls::TextBlock();
+                lt.Text(winrt::hstring{ lbl.name });
+                lt.FontSize(9.5);
+                lb.Child(lt);
+                metaPanel.Children().Append(lb);
+            }
+            metaPanel.Background(WUX::Media::SolidColorBrush{ Windows::UI::ColorHelper::FromArgb(1, 0, 0, 0) });
+            metaPanel.Tapped([weakThis, itemCopy](auto&&, auto&&) {
+                if (auto p = weakThis.get())
+                {
+                    p->_ShowGitHubItemDetailOverlay(itemCopy);
+                }
+            });
+            WUX::Controls::Grid::SetColumn(metaPanel, 0);
+            line2.Children().Append(metaPanel);
+
+            auto actions = WUX::Controls::StackPanel();
+            actions.Orientation(WUX::Controls::Orientation::Horizontal);
+            actions.Spacing(2);
+
+            auto agentBtn = makeCompactGhBtn(L"\xE99A", itemCopy.isPr ? L"Spin up agent for PR" : L"Take issue with Agent", Windows::UI::ColorHelper::FromArgb(255, 56, 189, 248));
+            agentBtn.Click([weakThis, itemCopy](auto&&, auto&&) {
+                if (auto p = weakThis.get())
+                {
+                    p->_SpinUpAgentForGitHubItem(itemCopy);
+                }
+            });
+            actions.Children().Append(agentBtn);
+
+            auto chatBtn = makeCompactGhBtn(L"\xE8BD", itemCopy.isPr ? L"Chat about this PR" : L"Chat about this issue", Windows::UI::ColorHelper::FromArgb(255, 16, 163, 127));
+            chatBtn.Click([weakThis, itemCopy](auto&&, auto&&) {
+                if (auto p = weakThis.get())
+                {
+                    p->_ChatAboutGitHubItem(itemCopy);
+                }
+            });
+            actions.Children().Append(chatBtn);
+
+            if (itemCopy.isPr && isOpen)
+            {
+                auto mergeBtn = makeCompactGhBtn(L"\xE8F1", L"Merge PR...", Windows::UI::ColorHelper::FromArgb(255, 168, 85, 247));
+                mergeBtn.Click([weakThis, itemCopy](auto&&, auto&&) {
+                    if (auto p = weakThis.get())
+                    {
+                        p->_ShowGitHubMergeOverlay(itemCopy);
+                    }
+                });
+                actions.Children().Append(mergeBtn);
+            }
+
+            auto editBtn = makeCompactGhBtn(L"\xE70F", L"Edit title / body", Windows::UI::ColorHelper::FromArgb(255, 250, 204, 21));
+            editBtn.Click([weakThis, itemCopy](auto&&, auto&&) {
+                if (auto p = weakThis.get())
+                {
+                    p->_ShowGitHubEditOverlay(itemCopy);
+                }
+            });
+            actions.Children().Append(editBtn);
+
+            auto closeBtn = makeCompactGhBtn(isOpen ? L"\xE711" : L"\xE72C",
+                                             isOpen ? (itemCopy.isPr ? L"Close PR" : L"Close Issue") : (itemCopy.isPr ? L"Reopen PR" : L"Reopen Issue"),
+                                             isOpen ? Windows::UI::ColorHelper::FromArgb(255, 248, 113, 113) : Windows::UI::ColorHelper::FromArgb(255, 74, 222, 128));
+            closeBtn.Click([weakThis, itemCopy, isOpen](auto&&, auto&&) {
+                if (auto p = weakThis.get())
+                {
+                    const auto repo = p->_ghSelectedRepo;
+                    const bool isPr = itemCopy.isPr;
+                    const int num = itemCopy.number;
+                    const std::wstring verb = isOpen ? L"Closing " : L"Reopening ";
+                    p->_RunGitHubActionAsync(verb + (isPr ? L"PR #" : L"Issue #") + std::to_wstring(num) + L"...",
+                                             [repo, isPr, num, isOpen](std::wstring& outErr) {
+                                                 return GitHubCliHelper::CloseOrReopenItem(repo, isPr, num, isOpen, L"", outErr);
+                                             });
+                }
+            });
+            actions.Children().Append(closeBtn);
+
+            WUX::Controls::Grid::SetColumn(actions, 1);
+            line2.Children().Append(actions);
+            body.Children().Append(line2);
+            row.Children().Append(body);
+
+            // Rich tooltip
+            std::wstring tip = (itemCopy.isPr ? L"PR #" : L"Issue #") + std::to_wstring(itemCopy.number) + L" — " + itemCopy.title +
+                               L"\nState: " + itemCopy.state + (itemCopy.isDraft ? L" (Draft)" : L"");
+            if (!itemCopy.author.empty()) tip += L"\nAuthor: " + itemCopy.author;
+            if (!itemCopy.headRefName.empty()) tip += L"\nBranch: " + itemCopy.headRefName;
+            WUX::Controls::ToolTipService::SetToolTip(row, winrt::box_value(winrt::hstring{ tip }));
+
+            // Context menu
+            auto menu = WUX::Controls::MenuFlyout();
+            auto addMenu = [&menu](const wchar_t* text, const wchar_t* glyph, std::function<void()> onClick) {
+                auto mi = WUX::Controls::MenuFlyoutItem();
+                mi.Text(text);
+                WUX::Controls::FontIcon ic;
+                ic.FontFamily(WUX::Media::FontFamily{ L"Segoe Fluent Icons, Segoe MDL2 Assets" });
+                ic.Glyph(glyph);
+                mi.Icon(ic);
+                mi.Click([onClick = std::move(onClick)](auto&&, auto&&) { onClick(); });
+                menu.Items().Append(mi);
+            };
+
+            addMenu(itemCopy.isPr ? L"Spin Up Agent for PR..." : L"Spin Up Agent for Issue...", L"\xE99A", [weakThis, itemCopy]() {
+                if (auto p = weakThis.get()) p->_SpinUpAgentForGitHubItem(itemCopy);
+            });
+            addMenu(itemCopy.isPr ? L"Chat about this PR" : L"Chat about this issue", L"\xE8BD", [weakThis, itemCopy]() {
+                if (auto p = weakThis.get()) p->_ChatAboutGitHubItem(itemCopy);
+            });
+            addMenu(L"Inspect Details & Comments", L"\xE8A5", [weakThis, itemCopy]() {
+                if (auto p = weakThis.get()) p->_ShowGitHubItemDetailOverlay(itemCopy);
+            });
+            menu.Items().Append(WUX::Controls::MenuFlyoutSeparator());
+            if (itemCopy.isPr && isOpen)
+            {
+                addMenu(L"Merge Pull Request...", L"\xE8F1", [weakThis, itemCopy]() {
+                    if (auto p = weakThis.get()) p->_ShowGitHubMergeOverlay(itemCopy);
+                });
+                if (itemCopy.isDraft)
+                {
+                    addMenu(L"Mark Ready for Review", L"\xE73E", [weakThis, itemCopy]() {
+                        if (auto p = weakThis.get())
+                        {
+                            const auto repo = p->_ghSelectedRepo;
+                            const int num = itemCopy.number;
+                            p->_RunGitHubActionAsync(L"Marking PR #" + std::to_wstring(num) + L" ready...",
+                                                     [repo, num](std::wstring& outErr) {
+                                                         return GitHubCliHelper::MarkPullRequestReady(repo, num, outErr);
+                                                     });
+                        }
+                    });
+                }
+            }
+            addMenu(L"Edit Title / Body...", L"\xE70F", [weakThis, itemCopy]() {
+                if (auto p = weakThis.get()) p->_ShowGitHubEditOverlay(itemCopy);
+            });
+            addMenu(L"Add Comment...", L"\xE90A", [weakThis, itemCopy]() {
+                if (auto p = weakThis.get()) p->_ShowGitHubCommentOverlay(itemCopy);
+            });
+            addMenu(isOpen ? (itemCopy.isPr ? L"Close PR" : L"Close Issue") : (itemCopy.isPr ? L"Reopen PR" : L"Reopen Issue"),
+                    isOpen ? L"\xE711" : L"\xE72C",
+                    [weakThis, itemCopy, isOpen]() {
+                        if (auto p = weakThis.get())
+                        {
+                            const auto repo = p->_ghSelectedRepo;
+                            const bool isPr = itemCopy.isPr;
+                            const int num = itemCopy.number;
+                            p->_RunGitHubActionAsync((isOpen ? L"Closing " : L"Reopening ") + std::wstring(isPr ? L"PR #" : L"Issue #") + std::to_wstring(num) + L"...",
+                                                     [repo, isPr, num, isOpen](std::wstring& outErr) {
+                                                         return GitHubCliHelper::CloseOrReopenItem(repo, isPr, num, isOpen, L"", outErr);
+                                                     });
+                        }
+                    });
+            if (!itemCopy.url.empty())
+            {
+                menu.Items().Append(WUX::Controls::MenuFlyoutSeparator());
+                addMenu(L"Open in Default Browser", L"\xE8A7", [weakThis, itemCopy]() {
+                    if (auto p = weakThis.get())
+                    {
+                        p->_OpenExternalBrowser(itemCopy.url);
+                    }
+                });
+                addMenu(L"Open in Web Tab", L"\xE774", [weakThis, itemCopy]() {
+                    if (auto p = weakThis.get())
+                    {
+                        const std::wstring tabTitle = (itemCopy.isPr ? L"PR #" : L"Issue #") + std::to_wstring(itemCopy.number);
+                        p->_CreateWebViewTab(winrt::hstring{ itemCopy.url }, winrt::hstring{ tabTitle });
+                    }
+                });
+            }
+            row.ContextFlyout(menu);
+            return row;
+        };
+
+        // Section 1: Pull Requests
+        lvItems.Append(makeSectionHeader(L"Pull Requests",
+                                         filteredPrs.size(),
+                                         _ghPrsExpanded,
+                                         Windows::UI::ColorHelper::FromArgb(255, 168, 85, 247),
+                                         L"\xE8F1",
+                                         true));
+        if (_ghPrsExpanded)
+        {
+            if (filteredPrs.empty())
+            {
+                auto empty = WUX::Controls::TextBlock();
+                empty.Text(L"  No matching PRs.");
+                empty.FontSize(11);
+                empty.Opacity(0.55);
+                empty.Margin(WUX::ThicknessHelper::FromLengths(12, 2, 0, 4));
+                lvItems.Append(empty);
+            }
+            else
+            {
+                for (const auto* pr : filteredPrs)
+                {
+                    lvItems.Append(makeItemRow(*pr));
+                }
+            }
+        }
+
+        // Section 2: Issues
+        lvItems.Append(makeSectionHeader(L"Issues",
+                                         filteredIssues.size(),
+                                         _ghIssuesExpanded,
+                                         Windows::UI::ColorHelper::FromArgb(255, 34, 197, 94),
+                                         L"\xE946",
+                                         false));
+        if (_ghIssuesExpanded)
+        {
+            if (filteredIssues.empty())
+            {
+                auto empty = WUX::Controls::TextBlock();
+                empty.Text(L"  No matching issues.");
+                empty.FontSize(11);
+                empty.Opacity(0.55);
+                empty.Margin(WUX::ThicknessHelper::FromLengths(12, 2, 0, 4));
+                lvItems.Append(empty);
+            }
+            else
+            {
+                for (const auto* issue : filteredIssues)
+                {
+                    lvItems.Append(makeItemRow(*issue));
+                }
+            }
+        }
+    }
+
+    void TerminalPage::_RunGitHubActionAsync(const std::wstring& busyText,
+                                             std::function<bool(std::wstring& outError)> work,
+                                             bool refreshAfter)
+    {
+        if (auto ring = this->GitHubLoadingRing())
+        {
+            ring.IsActive(true);
+            ring.Visibility(WUX::Visibility::Visible);
+        }
+        if (auto status = this->GitHubStatusText())
+        {
+            status.Text(winrt::hstring{ busyText });
+        }
+
+        auto weakThis = get_weak();
+        auto dispatcher = Dispatcher();
+        std::thread([weakThis, dispatcher, work = std::move(work), refreshAfter]() {
+            std::wstring err;
+            const bool ok = work(err);
+            dispatcher.RunAsync(CoreDispatcherPriority::Normal, [weakThis, ok, err = std::move(err), refreshAfter]() {
+                auto page = weakThis.get();
+                if (!page)
+                {
+                    return;
+                }
+                if (auto ring = page->GitHubLoadingRing())
+                {
+                    ring.IsActive(false);
+                    ring.Visibility(WUX::Visibility::Collapsed);
+                }
+                if (!ok)
+                {
+                    if (auto status = page->GitHubStatusText())
+                    {
+                        status.Text(winrt::hstring{ L"Failed: " + err });
+                    }
+                    auto errText = WUX::Controls::TextBlock();
+                    errText.Text(winrt::hstring{ err });
+                    errText.TextWrapping(WUX::TextWrapping::Wrap);
+                    errText.IsTextSelectionEnabled(true);
+                    errText.MaxWidth(500);
+                    page->_ShowModalOverlay(L"GitHub Action Failed", errText, L"", nullptr, L"", nullptr, L"Close");
+                }
+                else if (refreshAfter)
+                {
+                    page->_RefreshGitHubTree();
+                }
+            });
+        }).detach();
+    }
+
+    void TerminalPage::_SpinUpAgentForGitHubItem(const GitHubCliHelper::GhItem& item)
+    {
+        std::wstring folderName = L"SmoofOS";
+        for (const auto& r : _ghRepos)
+        {
+            if (toLowerSidebar(r.slug) == toLowerSidebar(_ghSelectedRepo))
+            {
+                folderName = r.folderName;
+                break;
+            }
+        }
+
+        NewAgentPrefill prefill;
+        prefill.repoName = folderName;
+        const std::wstring numStr = std::to_wstring(item.number);
+        if (item.isPr)
+        {
+            prefill.issueNumber = L"PR#" + numStr;
+            prefill.tabTitle = folderName + L" PR#" + numStr;
+            prefill.initialPrompt = L"Read AGENTS.md in this repository first, then inspect GitHub PR #" + numStr +
+                                    (item.headRefName.empty() ? L"" : (L" on branch " + item.headRefName)) +
+                                    L" (using gh pr view " + numStr + L" and gh pr diff " + numStr +
+                                    L") — \"" + item.title + L"\" — following the method and rules defined in AGENTS.md.";
+        }
+        else
+        {
+            prefill.issueNumber = L"#" + numStr;
+            prefill.tabTitle = folderName + L" #" + numStr;
+            prefill.initialPrompt = L"Read AGENTS.md in this repository first, then pull GitHub issue #" + numStr +
+                                    L" (using gh issue view " + numStr +
+                                    L") — \"" + item.title + L"\" — and work on it following the method and rules defined in AGENTS.md.";
+        }
+        _ShowNewAgentLauncherDialog(std::move(prefill));
+    }
+
+    void TerminalPage::_ShowGitHubItemDetailOverlay(const GitHubCliHelper::GhItem& item)
+    {
+        auto weakThis = get_weak();
+        const auto repo = _ghSelectedRepo;
+        const bool isOpen = (toLowerSidebar(item.state) == L"open");
+
+        auto panel = WUX::Controls::StackPanel();
+        panel.Spacing(10);
+        panel.MinWidth(520);
+        panel.MaxWidth(580);
+
+        // Quick action strip inside modal body
+        auto quickBar = WUX::Controls::StackPanel();
+        quickBar.Orientation(WUX::Controls::Orientation::Horizontal);
+        quickBar.Spacing(6);
+
+        auto addQuickBtn = [&quickBar](const wchar_t* label, std::function<void()> onClick) {
+            auto b = WUX::Controls::Button();
+            b.Content(winrt::box_value(label));
+            b.Padding(WUX::ThicknessHelper::FromLengths(8, 3, 8, 3));
+            b.FontSize(11);
+            b.Click([onClick = std::move(onClick)](auto&&, auto&&) { onClick(); });
+            quickBar.Children().Append(b);
+        };
+
+        addQuickBtn(L"Comment...", [weakThis, item]() {
+            if (auto p = weakThis.get()) p->_ShowGitHubCommentOverlay(item);
+        });
+        addQuickBtn(item.isPr ? L"Chat about this PR" : L"Chat about this issue", [weakThis, item]() {
+            if (auto p = weakThis.get())
+            {
+                p->Dispatcher().RunAsync(CoreDispatcherPriority::Normal, [weakThis, item]() {
+                    if (auto p2 = weakThis.get()) p2->_ChatAboutGitHubItem(item);
+                });
+            }
+        });
+        addQuickBtn(isOpen ? (item.isPr ? L"Close PR" : L"Close Issue") : (item.isPr ? L"Reopen PR" : L"Reopen Issue"),
+                    [weakThis, item, isOpen, repo]() {
+                        if (auto p = weakThis.get())
+                        {
+                            p->_CloseModalOverlay();
+                            p->_RunGitHubActionAsync((isOpen ? L"Closing " : L"Reopening ") + std::wstring(item.isPr ? L"PR #" : L"Issue #") + std::to_wstring(item.number) + L"...",
+                                                     [repo, isPr = item.isPr, num = item.number, isOpen](std::wstring& outErr) {
+                                                         return GitHubCliHelper::CloseOrReopenItem(repo, isPr, num, isOpen, L"", outErr);
+                                                     });
+                        }
+                    });
+        if (item.isPr)
+        {
+            addQuickBtn(L"Spin Up Agent", [weakThis, item]() {
+                if (auto p = weakThis.get()) p->_SpinUpAgentForGitHubItem(item);
+            });
+        }
+        if (!item.url.empty())
+        {
+            addQuickBtn(L"Open in Browser", [weakThis, item]() {
+                if (auto p = weakThis.get())
+                {
+                    p->_OpenExternalBrowser(item.url);
+                }
+            });
+            addQuickBtn(L"Open Web Tab", [weakThis, item]() {
+                if (auto p = weakThis.get())
+                {
+                    p->_CloseModalOverlay();
+                    const std::wstring tabTitle = (item.isPr ? L"PR #" : L"Issue #") + std::to_wstring(item.number);
+                    p->_CreateWebViewTab(winrt::hstring{ item.url }, winrt::hstring{ tabTitle });
+                }
+            });
+        }
+        panel.Children().Append(quickBar);
+
+        if (!item.url.empty())
+        {
+            auto linkBtn = WUX::Controls::HyperlinkButton();
+            linkBtn.Content(winrt::box_value(winrt::hstring{ item.url }));
+            linkBtn.Padding(WUX::ThicknessHelper::FromUniformLength(0));
+            linkBtn.FontSize(11.5);
+            linkBtn.Click([weakThis, url = item.url](auto&&, auto&&) {
+                if (auto p = weakThis.get())
+                {
+                    p->_OpenExternalBrowser(url);
+                }
+            });
+            panel.Children().Append(linkBtn);
+        }
+
+        auto metaText = WUX::Controls::TextBlock();
+        std::wstring metaLine = item.state + (item.isDraft ? L" (Draft)" : L"");
+        if (!item.author.empty()) metaLine += L" · by " + item.author;
+        if (!item.headRefName.empty()) metaLine += L" · branch: " + item.headRefName;
+        metaText.Text(winrt::hstring{ metaLine });
+        metaText.FontSize(12);
+        metaText.Opacity(0.8);
+        metaText.TextWrapping(WUX::TextWrapping::Wrap);
+        panel.Children().Append(metaText);
+
+        auto loadingRow = WUX::Controls::StackPanel();
+        loadingRow.Orientation(WUX::Controls::Orientation::Horizontal);
+        loadingRow.Spacing(8);
+        auto ring = Microsoft::UI::Xaml::Controls::ProgressRing();
+        ring.Width(16);
+        ring.Height(16);
+        ring.IsActive(true);
+        auto loadingLbl = WUX::Controls::TextBlock();
+        loadingLbl.Text(L"Loading details via gh...");
+        loadingLbl.Opacity(0.75);
+        loadingRow.Children().Append(ring);
+        loadingRow.Children().Append(loadingLbl);
+        panel.Children().Append(loadingRow);
+
+        auto bodyBox = WUX::Controls::TextBlock();
+        bodyBox.TextWrapping(WUX::TextWrapping::Wrap);
+        bodyBox.IsTextSelectionEnabled(true);
+        bodyBox.FontSize(12.5);
+        bodyBox.Visibility(WUX::Visibility::Collapsed);
+        panel.Children().Append(bodyBox);
+
+        auto commentsPanel = WUX::Controls::StackPanel();
+        commentsPanel.Spacing(6);
+        panel.Children().Append(commentsPanel);
+
+        const std::wstring headerTitle = (item.isPr ? L"PR #" : L"Issue #") + std::to_wstring(item.number) + L": " + item.title;
+        const std::wstring primaryLabel = item.isPr ? (isOpen ? L"Merge PR..." : L"Reopen PR") : L"Spin Up Agent";
+        auto dispatcher = Dispatcher();
+        auto onPrimary = [weakThis, dispatcher, item, isOpen, repo]() {
+            dispatcher.RunAsync(CoreDispatcherPriority::Normal, [weakThis, item, isOpen, repo]() {
+                auto p = weakThis.get();
+                if (!p) return;
+                if (item.isPr)
+                {
+                    if (isOpen)
+                    {
+                        p->_ShowGitHubMergeOverlay(item);
+                    }
+                    else
+                    {
+                        p->_RunGitHubActionAsync(L"Reopening PR #" + std::to_wstring(item.number) + L"...",
+                                                 [repo, num = item.number](std::wstring& outErr) {
+                                                     return GitHubCliHelper::CloseOrReopenItem(repo, true, num, false, L"", outErr);
+                                                 });
+                    }
+                }
+                else
+                {
+                    p->_SpinUpAgentForGitHubItem(item);
+                }
+            });
+        };
+        auto onSecondary = [weakThis, dispatcher, item]() {
+            dispatcher.RunAsync(CoreDispatcherPriority::Normal, [weakThis, item]() {
+                if (auto p = weakThis.get())
+                {
+                    p->_ShowGitHubEditOverlay(item);
+                }
+            });
+        };
+
+        _ShowModalOverlay(winrt::hstring{ headerTitle },
+                          panel,
+                          winrt::hstring{ primaryLabel },
+                          onPrimary,
+                          L"Edit",
+                          onSecondary,
+                          L"Close");
+
+        std::thread([dispatcher, repo, isPr = item.isPr, num = item.number, ring, loadingRow, metaText, bodyBox, commentsPanel]() {
+            GitHubCliHelper::GhItemDetails details;
+            std::wstring err;
+            const bool ok = GitHubCliHelper::ViewItemDetails(repo, isPr, num, details, err);
+            dispatcher.RunAsync(CoreDispatcherPriority::Normal,
+                [ok, details = std::move(details), err = std::move(err), ring, loadingRow, metaText, bodyBox, commentsPanel]() mutable {
+                    ring.IsActive(false);
+                    loadingRow.Visibility(WUX::Visibility::Collapsed);
+                    bodyBox.Visibility(WUX::Visibility::Visible);
+                    if (!ok)
+                    {
+                        bodyBox.Text(winrt::hstring{ L"Failed to load details: " + err });
+                        return;
+                    }
+                    std::wstring meta = details.state + (details.isDraft ? L" (Draft)" : L"");
+                    if (!details.author.empty()) meta += L" · by " + details.author;
+                    if (!details.headRefName.empty())
+                    {
+                        meta += L" · " + details.headRefName;
+                        if (!details.baseRefName.empty()) meta += L" -> " + details.baseRefName;
+                    }
+                    if (!details.mergeable.empty()) meta += L" · mergeable: " + details.mergeable;
+                    if (!details.reviewDecision.empty()) meta += L" · review: " + details.reviewDecision;
+                    metaText.Text(winrt::hstring{ meta });
+
+                    bodyBox.Text(winrt::hstring{ details.body.empty() ? L"(No description)" : details.body });
+
+                    if (!details.comments.empty())
+                    {
+                        auto ch = WUX::Controls::TextBlock();
+                        ch.Text(winrt::hstring{ L"Comments (" + std::to_wstring(details.comments.size()) + L")" });
+                        ch.FontWeight(Windows::UI::Text::FontWeights::SemiBold());
+                        ch.Margin(WUX::ThicknessHelper::FromLengths(0, 8, 0, 2));
+                        commentsPanel.Children().Append(ch);
+
+                        for (const auto& c : details.comments)
+                        {
+                            auto card = WUX::Controls::Border();
+                            card.Padding(WUX::ThicknessHelper::FromUniformLength(8));
+                            card.CornerRadius(WUX::CornerRadiusHelper::FromUniformRadius(4));
+                            card.Background(WUX::Media::SolidColorBrush{ Windows::UI::ColorHelper::FromArgb(24, 255, 255, 255) });
+                            auto cs = WUX::Controls::StackPanel();
+                            cs.Spacing(3);
+                            auto ct = WUX::Controls::TextBlock();
+                            ct.Text(winrt::hstring{ c.author + (c.createdAt.empty() ? L"" : (L" · " + c.createdAt)) });
+                            ct.FontSize(10.5);
+                            ct.Opacity(0.7);
+                            auto cb = WUX::Controls::TextBlock();
+                            cb.Text(winrt::hstring{ c.body });
+                            cb.TextWrapping(WUX::TextWrapping::Wrap);
+                            cb.IsTextSelectionEnabled(true);
+                            cb.FontSize(12);
+                            cs.Children().Append(ct);
+                            cs.Children().Append(cb);
+                            card.Child(cs);
+                            commentsPanel.Children().Append(card);
+                        }
+                    }
+                });
+        }).detach();
+    }
+
+    void TerminalPage::_ShowGitHubEditOverlay(const GitHubCliHelper::GhItem& item)
+    {
+        auto weakThis = get_weak();
+        const auto repo = _ghSelectedRepo;
+
+        auto panel = WUX::Controls::StackPanel();
+        panel.Spacing(8);
+        panel.MinWidth(520);
+
+        auto tLbl = WUX::Controls::TextBlock();
+        tLbl.Text(L"Title:");
+        panel.Children().Append(tLbl);
+
+        auto titleBox = WUX::Controls::TextBox();
+        titleBox.Text(winrt::hstring{ item.title });
+        panel.Children().Append(titleBox);
+
+        auto bLbl = WUX::Controls::TextBlock();
+        bLbl.Text(L"Body (Markdown):");
+        panel.Children().Append(bLbl);
+
+        auto bodyBox = WUX::Controls::TextBox();
+        bodyBox.AcceptsReturn(true);
+        bodyBox.TextWrapping(WUX::TextWrapping::Wrap);
+        bodyBox.MinHeight(180);
+        bodyBox.MaxHeight(320);
+        bodyBox.PlaceholderText(L"Loading current body...");
+        panel.Children().Append(bodyBox);
+
+        auto onSave = [weakThis, repo, isPr = item.isPr, num = item.number, titleBox, bodyBox]() {
+            if (auto p = weakThis.get())
+            {
+                const std::wstring newTitle{ titleBox.Text() };
+                const std::wstring newBody{ bodyBox.Text() };
+                if (newTitle.empty())
+                {
+                    return;
+                }
+                p->_RunGitHubActionAsync(L"Saving " + std::wstring(isPr ? L"PR #" : L"Issue #") + std::to_wstring(num) + L"...",
+                                         [repo, isPr, num, newTitle, newBody](std::wstring& outErr) {
+                                             return GitHubCliHelper::EditItem(repo, isPr, num, newTitle, newBody, outErr);
+                                         });
+            }
+        };
+
+        const std::wstring overlayTitle = std::wstring(item.isPr ? L"Edit PR #" : L"Edit Issue #") + std::to_wstring(item.number);
+        _ShowModalOverlay(winrt::hstring{ overlayTitle }, panel, L"Save", onSave, L"", nullptr, L"Cancel", titleBox);
+
+        // Fetch existing body off the UI thread so saving never wipes it accidentally.
+        auto dispatcher = Dispatcher();
+        std::thread([dispatcher, repo, isPr = item.isPr, num = item.number, bodyBox]() {
+            GitHubCliHelper::GhItemDetails details;
+            std::wstring err;
+            if (GitHubCliHelper::ViewItemDetails(repo, isPr, num, details, err))
+            {
+                dispatcher.RunAsync(CoreDispatcherPriority::Normal, [bodyBox, body = std::move(details.body)]() {
+                    if (bodyBox.Text().empty())
+                    {
+                        bodyBox.Text(winrt::hstring{ body });
+                    }
+                    bodyBox.PlaceholderText(L"");
+                });
+            }
+        }).detach();
+    }
+
+    void TerminalPage::_ShowGitHubCommentOverlay(const GitHubCliHelper::GhItem& item)
+    {
+        auto weakThis = get_weak();
+        const auto repo = _ghSelectedRepo;
+
+        auto panel = WUX::Controls::StackPanel();
+        panel.Spacing(8);
+        panel.MinWidth(480);
+
+        auto lbl = WUX::Controls::TextBlock();
+        lbl.Text(L"Comment (Markdown):");
+        panel.Children().Append(lbl);
+
+        auto commentBox = WUX::Controls::TextBox();
+        commentBox.AcceptsReturn(true);
+        commentBox.TextWrapping(WUX::TextWrapping::Wrap);
+        commentBox.MinHeight(120);
+        commentBox.MaxHeight(260);
+        commentBox.PlaceholderText(L"Write a comment...");
+        panel.Children().Append(commentBox);
+
+        auto onPost = [weakThis, repo, isPr = item.isPr, num = item.number, commentBox]() {
+            if (auto p = weakThis.get())
+            {
+                const std::wstring body{ commentBox.Text() };
+                if (body.empty())
+                {
+                    return;
+                }
+                p->_RunGitHubActionAsync(L"Posting comment on " + std::wstring(isPr ? L"PR #" : L"Issue #") + std::to_wstring(num) + L"...",
+                                         [repo, isPr, num, body](std::wstring& outErr) {
+                                             return GitHubCliHelper::CommentItem(repo, isPr, num, body, outErr);
+                                         },
+                                         false);
+            }
+        };
+
+        const std::wstring overlayTitle = std::wstring(item.isPr ? L"Comment on PR #" : L"Comment on Issue #") + std::to_wstring(item.number);
+        _ShowModalOverlay(winrt::hstring{ overlayTitle }, panel, L"Post Comment", onPost, L"", nullptr, L"Cancel", commentBox);
+    }
+
+    void TerminalPage::_ShowGitHubMergeOverlay(const GitHubCliHelper::GhItem& pr)
+    {
+        auto weakThis = get_weak();
+        const auto repo = _ghSelectedRepo;
+
+        auto panel = WUX::Controls::StackPanel();
+        panel.Spacing(10);
+        panel.MinWidth(440);
+
+        auto summary = WUX::Controls::TextBlock();
+        summary.Text(winrt::hstring{ L"PR #" + std::to_wstring(pr.number) + L": " + pr.title +
+                                     (pr.headRefName.empty() ? L"" : (L"\nBranch: " + pr.headRefName)) });
+        summary.TextWrapping(WUX::TextWrapping::Wrap);
+        panel.Children().Append(summary);
+
+        auto mLbl = WUX::Controls::TextBlock();
+        mLbl.Text(L"Merge method:");
+        panel.Children().Append(mLbl);
+
+        auto methodCombo = WUX::Controls::ComboBox();
+        methodCombo.HorizontalAlignment(WUX::HorizontalAlignment::Stretch);
+        methodCombo.Items().Append(winrt::box_value(L"Squash and merge"));
+        methodCombo.Items().Append(winrt::box_value(L"Create a merge commit"));
+        methodCombo.Items().Append(winrt::box_value(L"Rebase and merge"));
+        methodCombo.SelectedIndex(0);
+        panel.Children().Append(methodCombo);
+
+        auto deleteBranchCheck = WUX::Controls::CheckBox();
+        deleteBranchCheck.Content(winrt::box_value(L"Delete branch after merge"));
+        deleteBranchCheck.IsChecked(false);
+        panel.Children().Append(deleteBranchCheck);
+
+        auto onMerge = [weakThis, repo, num = pr.number, methodCombo, deleteBranchCheck]() {
+            if (auto p = weakThis.get())
+            {
+                std::wstring method = L"squash";
+                if (methodCombo.SelectedIndex() == 1) method = L"merge";
+                else if (methodCombo.SelectedIndex() == 2) method = L"rebase";
+                const bool delBranch = deleteBranchCheck.IsChecked() && deleteBranchCheck.IsChecked().Value();
+                p->_RunGitHubActionAsync(L"Merging PR #" + std::to_wstring(num) + L"...",
+                                         [repo, num, method, delBranch](std::wstring& outErr) {
+                                             return GitHubCliHelper::MergePullRequest(repo, num, method, delBranch, outErr);
+                                         });
+            }
+        };
+
+        const std::wstring overlayTitle = L"Merge PR #" + std::to_wstring(pr.number);
+        _ShowModalOverlay(winrt::hstring{ overlayTitle }, panel, L"Merge", onMerge, L"", nullptr, L"Cancel", methodCombo);
+    }
+
+    void TerminalPage::_ShowGitHubNewIssueOverlay()
+    {
+        auto weakThis = get_weak();
+        const auto repo = _ghSelectedRepo;
+
+        auto panel = WUX::Controls::StackPanel();
+        panel.Spacing(8);
+        panel.MinWidth(500);
+
+        auto tLbl = WUX::Controls::TextBlock();
+        tLbl.Text(winrt::hstring{ L"New Issue in " + repo + L" — Title:" });
+        panel.Children().Append(tLbl);
+
+        auto titleBox = WUX::Controls::TextBox();
+        titleBox.PlaceholderText(L"Issue title");
+        panel.Children().Append(titleBox);
+
+        auto bLbl = WUX::Controls::TextBlock();
+        bLbl.Text(L"Body (Markdown):");
+        panel.Children().Append(bLbl);
+
+        auto bodyBox = WUX::Controls::TextBox();
+        bodyBox.AcceptsReturn(true);
+        bodyBox.TextWrapping(WUX::TextWrapping::Wrap);
+        bodyBox.MinHeight(150);
+        bodyBox.MaxHeight(300);
+        bodyBox.PlaceholderText(L"Describe the issue...");
+        panel.Children().Append(bodyBox);
+
+        auto onCreate = [weakThis, repo, titleBox, bodyBox]() {
+            if (auto p = weakThis.get())
+            {
+                const std::wstring title{ titleBox.Text() };
+                const std::wstring body{ bodyBox.Text() };
+                if (title.empty())
+                {
+                    return;
+                }
+                p->_RunGitHubActionAsync(L"Creating issue in " + repo + L"...",
+                                         [repo, title, body](std::wstring& outErr) {
+                                             std::wstring outUrl;
+                                             return GitHubCliHelper::CreateIssue(repo, title, body, outUrl, outErr);
+                                         });
+            }
+        };
+
+        _ShowModalOverlay(L"New GitHub Issue", panel, L"Create Issue", onCreate, L"", nullptr, L"Cancel", titleBox);
     }
 
     void TerminalPage::_CreateWin32AppTab(const winrt::hstring& executable, const winrt::hstring& title, const winrt::hstring& args)

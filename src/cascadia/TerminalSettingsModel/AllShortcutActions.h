@@ -68,6 +68,7 @@
     ON_ALL_ACTIONS(SetTabColor)             \
     ON_ALL_ACTIONS(OpenTabColorPicker)      \
     ON_ALL_ACTIONS(RenameTab)               \
+    ON_ALL_ACTIONS(SetTabMetadata)          \
     ON_ALL_ACTIONS(OpenTabRenamer)          \
     ON_ALL_ACTIONS(ExecuteCommandline)      \
     ON_ALL_ACTIONS(ToggleCommandPalette)    \
@@ -139,6 +140,7 @@
     ON_ALL_ACTIONS_WITH_ARGS(SetMaximized)         \
     ON_ALL_ACTIONS_WITH_ARGS(PrevTab)              \
     ON_ALL_ACTIONS_WITH_ARGS(RenameTab)            \
+    ON_ALL_ACTIONS_WITH_ARGS(SetTabMetadata)       \
     ON_ALL_ACTIONS_WITH_ARGS(RenameWindow)         \
     ON_ALL_ACTIONS_WITH_ARGS(ResizePane)           \
     ON_ALL_ACTIONS_WITH_ARGS(ScrollDown)           \

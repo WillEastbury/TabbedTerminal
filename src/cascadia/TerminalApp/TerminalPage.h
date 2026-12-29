@@ -4,6 +4,9 @@
 #pragma once
 
 #include <ThrottledFunc.h>
+#include <atomic>
+#include <functional>
+#include <unordered_set>
 
 #include "TerminalPage.g.h"
 #include "Tab.h"
@@ -14,6 +17,9 @@
 #include "LaunchPositionRequest.g.h"
 #include "Toast.h"
 #include "ContainerEnumerator.h"
+#include "AgentSessionEnumerator.h"
+#include "GitHubCliHelper.h"
+#include "PiosClusterHelper.h"
 
 #include "WindowsPackageManagerFactory.h"
 
@@ -229,8 +235,70 @@ namespace winrt::TerminalApp::implementation
         winrt::TerminalApp::ColorPickupFlyout _tabColorPicker{ nullptr };
 
         // Vertical tab sidebar
+        enum class SidebarGroupMode : int
+        {
+            ByConsole = 0,
+            BySwarm = 1,
+            ByFolder = 2,
+            Flat = 3,
+            BySwarmIssue = 4
+        };
+
+        enum class SidebarSortMode : int
+        {
+            Manual = 0,
+            Title = 1,
+            Console = 2,
+            Issue = 3,
+            Folder = 4
+        };
+
+        struct VerticalTabEntry
+        {
+            winrt::weak_ref<Tab> tab;
+            Windows::UI::Xaml::Controls::Grid rootGrid{ nullptr };
+            std::function<void(bool indented)> refresh;
+        };
+
         Windows::UI::Xaml::Controls::ListView _verticalTabListView{ nullptr };
+        SidebarGroupMode _sidebarGroupMode{ SidebarGroupMode::ByConsole };
+        SidebarSortMode _sidebarSortMode{ SidebarSortMode::Manual };
+        bool _initializingSidebarControls{ false };
+        bool _rebuildingSidebar{ false };
+        std::unordered_set<std::wstring> _collapsedSidebarGroups;
+        std::unordered_set<std::wstring> _collapsedSwarmIssues;
+        std::unordered_set<std::wstring> _lastRenderedCollapsedGroups;
+        SidebarGroupMode _lastRenderedGroupMode{ SidebarGroupMode::ByConsole };
+        std::vector<std::wstring> _sidebarGroupOrder;
+        std::vector<winrt::weak_ref<Tab>> _verticalDisplayTabs;
+        std::vector<std::wstring> _verticalDisplayHeaders;
+        std::vector<std::wstring> _lastRenderedRefKeys;
+        std::vector<VerticalTabEntry> _verticalTabEntries;
         bool _syncingTabSelection{ false };
+        bool _isModalOverlayOpen{ false };
+        winrt::Windows::UI::Xaml::DispatcherTimer _liveTelemetryTimer{ nullptr };
+        winrt::Windows::UI::Xaml::DispatcherTimer _startupSettleTimer{ nullptr };
+        bool _startupSettled{ false };
+        struct ManagedAgentRecord
+        {
+            uint32_t tabIndex{ 0 };
+            std::wstring agentShort;
+            std::wstring sessionId;
+            bool yolo{ true };
+            std::wstring worktreePath;
+            std::wstring repoSlug;
+            std::wstring issue;
+            std::wstring swarmGroup;
+            std::wstring customTitle;
+        };
+        std::vector<ManagedAgentRecord> _pendingManagedRestores;
+        bool _managedManifestLoaded{ false };
+        void _LoadManagedAgentsManifest();
+        void _SaveManagedAgentsManifest() const;
+        void _ApplyPendingManagedRestores();
+        std::shared_ptr<std::atomic<bool>> _liveTelemetryInFlight{ std::make_shared<std::atomic<bool>>(false) };
+        winrt::Windows::UI::Xaml::DispatcherTimer _sidebarBellFlashTimer{ nullptr };
+        int _sidebarBellFlashTicks{ 0 };
         bool _sidebarResizing{ false };
         double _sidebarResizeStartX{ 0 };
         double _sidebarResizeStartWidth{ 0 };
@@ -490,24 +558,157 @@ namespace winrt::TerminalApp::implementation
         void _OnSidebarResizePointerEntered(const IInspectable& sender, const Windows::UI::Xaml::Input::PointerRoutedEventArgs& args);
         void _OnSidebarResizePointerExited(const IInspectable& sender, const Windows::UI::Xaml::Input::PointerRoutedEventArgs& args);
         void _ApplyTabPosition();
+        bool _IsVerticalTabMode() const;
+        Windows::UI::Xaml::FrameworkElement _GetVerticalTabAnchor(const winrt::com_ptr<Tab>& tabImpl) const;
+        void _ShowTabRenameMetadataDialog(winrt::com_ptr<Tab> tabImpl);
+        void _CloseModalOverlay();
+        void _ShowModalOverlay(const winrt::hstring& title,
+                               const Windows::UI::Xaml::UIElement& body,
+                               const winrt::hstring& primaryText,
+                               std::function<void()> onPrimary,
+                               const winrt::hstring& secondaryText,
+                               std::function<void()> onSecondary,
+                               const winrt::hstring& closeText,
+                               const Windows::UI::Xaml::Controls::Control& initialFocus = nullptr,
+                               Windows::UI::Xaml::Controls::Button* outPrimaryButton = nullptr);
+        void _RebuildVerticalTabSidebar();
+        void _SyncVerticalTabSelection();
+        void _MoveSidebarGroup(const std::wstring& groupKey, int delta);
+        void _AssignSwarmIdToAllUngrouped(const std::wstring& swarmId);
+        void _ShowAssignUngroupedSwarmOverlay();
+        void _MoveTabInSidebar(const winrt::com_ptr<Tab>& tabImpl, int delta);
+        void _LoadSidebarPreferences();
+        void _SaveSidebarPreferences() const;
+        void _OnSidebarGroupByChanged(const IInspectable& sender, const Windows::UI::Xaml::Controls::SelectionChangedEventArgs& args);
+        void _OnSidebarSortByChanged(const IInspectable& sender, const Windows::UI::Xaml::Controls::SelectionChangedEventArgs& args);
+        void _OnSidebarCollapseToggleClick(const IInspectable& sender, const Windows::UI::Xaml::RoutedEventArgs& args);
+        void _ScheduleStartupTelemetrySettle();
+        void _StartLiveTelemetryTimer();
+        void _PollLiveTelemetry();
+        void _FlashSidebarForBell();
 
-        // Copilot session picker
+        // Sidebar panel mode & GitHub PRs/Issues state
+        enum class SidebarPanelMode : int
+        {
+            Tabs = 0,
+            GitHub = 1,
+            Pios = 2
+        };
+        SidebarPanelMode _sidebarPanelMode{ SidebarPanelMode::Tabs };
+        bool _piosHasLoadedOnce{ false };
+        bool _piosOnlineOnly{ false };
+        uint64_t _piosScanGeneration{ 0 };
+        winrt::Windows::UI::Xaml::DispatcherTimer _piosAutoRefreshTimer{ nullptr };
+        std::vector<PiosClusterHelper::PiosNodeInfo> _piosNodes;
+
+        struct QuickPromptItem
+        {
+            std::wstring label;
+            std::wstring text;
+        };
+        std::vector<QuickPromptItem> _quickPrompts;
+        bool _initializingGitHubControls{ false };
+        bool _ghHasLoadedOnce{ false };
+        bool _ghPrsExpanded{ true };
+        bool _ghIssuesExpanded{ true };
+        uint64_t _ghLoadGeneration{ 0 };
+        std::vector<GitHubCliHelper::RepoMapping> _ghRepos;
+        std::wstring _ghSelectedRepo{ L"WillEastbury/SmoofOS" };
+        std::wstring _ghSelectedState{ L"open" };
+        struct RepoOpenGitHubCache
+        {
+            bool loaded{ false };
+            bool loading{ false };
+            int64_t lastLoadedEpoch{ 0 };
+            std::unordered_map<int, GitHubCliHelper::GhItem> openPrs;
+            std::unordered_map<int, GitHubCliHelper::GhItem> openIssues;
+        };
+        std::unordered_map<std::wstring, RepoOpenGitHubCache> _ghOpenCache;
+        std::unordered_set<Tab*> _expandedTabPrRefs;
+        std::unordered_set<Tab*> _expandedTabIssueRefs;
+        std::unordered_set<Tab*> _expandedTabGitChanges;
+
+        std::vector<GitHubCliHelper::GhItem> _ghPrs;
+        std::vector<GitHubCliHelper::GhItem> _ghIssues;
+
+        struct NewAgentPrefill
+        {
+            std::wstring repoName;
+            std::wstring issueNumber;
+            std::wstring tabTitle;
+            std::wstring initialPrompt;
+            std::wstring groupName;
+        };
+
+        // Agent session picker (Grok, Antigravity, OpenCode, Codex, Copilot)
+        void _OnNewAgentButtonClick(const IInspectable& sender, const Windows::UI::Xaml::RoutedEventArgs& eventArgs);
+        void _ShowNewAgentLauncherDialog(std::optional<NewAgentPrefill> prefill = std::nullopt);
         void _OnCopilotSessionPickerClick(const IInspectable& sender, const Windows::UI::Xaml::RoutedEventArgs& eventArgs);
         void _OnUpdateRestartClick(const IInspectable& sender, const Windows::UI::Xaml::RoutedEventArgs& eventArgs);
         void _OnWebBrowserButtonClick(const IInspectable& sender, const Windows::UI::Xaml::RoutedEventArgs& eventArgs);
-        void _ShowCopilotSessionPicker();
-        void _CreateWebViewTab(const winrt::hstring& url, const winrt::hstring& title);
-        void _CreateWin32AppTab(const winrt::hstring& executable, const winrt::hstring& title, const winrt::hstring& args = L"");
-        struct CopilotSessionInfo
+        struct ChatGptTemplates
         {
-            std::wstring id;
-            std::wstring summary;
-            std::wstring repository;
-            std::wstring agentName;
-            std::wstring updatedAt;
+            std::wstring issueTemplate;
+            std::wstring prTemplate;
+            std::wstring openIssuesTemplate;
+            std::wstring unmergedPrsTemplate;
         };
-        std::vector<CopilotSessionInfo> _copilotSessions;
-        std::vector<CopilotSessionInfo> _EnumerateCopilotSessions();
+        ChatGptTemplates _chatGptTemplates;
+        bool _chatGptTemplatesLoaded{ false };
+
+        void _OnChatGptButtonClick(const IInspectable& sender, const Windows::UI::Xaml::RoutedEventArgs& eventArgs);
+        void _OpenChatGptTab(std::wstring_view prompt = {}, std::wstring_view titleOverride = {});
+        void _ShowChatGptPromptOverlay(std::wstring_view initialPrompt = {}, std::wstring_view titleHint = {});
+        void _EnsureChatGptTemplatesLoaded();
+        void _SaveChatGptTemplates() const;
+        void _ShowChatGptTemplatesOverlay();
+        void _OpenExternalBrowser(const std::wstring& url) const;
+        std::wstring _BuildChatGptUrl(std::wstring_view prompt) const;
+        void _ChatAboutGitHubItem(const GitHubCliHelper::GhItem& item);
+        void _ChatAboutAllOpenIssues();
+        void _ChatAboutUnmergedPrs();
+        void _ShowAgentSessionPicker();
+        void _LaunchAgentSession(const AgentSessionEnumerator::AgentSessionInfo& session, bool yolo);
+        winrt::TerminalApp::Tab _CreateWebViewTab(const winrt::hstring& url, const winrt::hstring& title);
+        void _CreateWin32AppTab(const winrt::hstring& executable, const winrt::hstring& title, const winrt::hstring& args = L"");
+
+        // GitHub PRs & Issues sidebar
+        void _OnSidebarTabsModeClick(const IInspectable& sender, const Windows::UI::Xaml::RoutedEventArgs& eventArgs);
+        void _OnSidebarGitHubModeClick(const IInspectable& sender, const Windows::UI::Xaml::RoutedEventArgs& eventArgs);
+        void _OnSidebarPiosModeClick(const IInspectable& sender, const Windows::UI::Xaml::RoutedEventArgs& eventArgs);
+        void _UpdateSidebarModeUI();
+        void _OnPiosRefreshClick(const IInspectable& sender, const Windows::UI::Xaml::RoutedEventArgs& eventArgs);
+        void _OnPiosOnlineOnlyToggled(const IInspectable& sender, const Windows::UI::Xaml::RoutedEventArgs& eventArgs);
+        void _RefreshPiosNodes();
+        void _UpdatePiosAutoRefreshTimer();
+        void _RebuildPiosNodesUI();
+        void _ShowPiosNodeInspectorOverlay(const PiosClusterHelper::PiosNodeInfo& node);
+        void _ShowPiosTerminalOverlay(const std::wstring& initialIp);
+        void _LoadQuickPrompts();
+        void _SaveQuickPrompts() const;
+        void _RebuildQuickPromptBar();
+        void _InjectQuickPrompt(const std::wstring& text);
+        void _OnAddQuickPromptClick(const IInspectable& sender, const Windows::UI::Xaml::RoutedEventArgs& eventArgs);
+        void _ShowQuickPromptEditorOverlay(std::optional<size_t> editIndex = std::nullopt);
+        void _InitGitHubSidebar();
+        void _RefreshGitHubTree();
+        void _RebuildGitHubTreeUI();
+        void _OnGitHubRepoChanged(const IInspectable& sender, const Windows::UI::Xaml::Controls::SelectionChangedEventArgs& args);
+        void _OnGitHubStateChanged(const IInspectable& sender, const Windows::UI::Xaml::Controls::SelectionChangedEventArgs& args);
+        void _OnGitHubSearchChanged(const IInspectable& sender, const Windows::UI::Xaml::Controls::TextChangedEventArgs& args);
+        void _OnGitHubRefreshClick(const IInspectable& sender, const Windows::UI::Xaml::RoutedEventArgs& eventArgs);
+        void _OnGitHubNewIssueClick(const IInspectable& sender, const Windows::UI::Xaml::RoutedEventArgs& eventArgs);
+        void _ShowGitHubItemDetailOverlay(const GitHubCliHelper::GhItem& item);
+        void _ShowGitHubEditOverlay(const GitHubCliHelper::GhItem& item);
+        void _ShowGitHubCommentOverlay(const GitHubCliHelper::GhItem& item);
+        void _ShowGitHubMergeOverlay(const GitHubCliHelper::GhItem& pr);
+        void _ShowGitHubNewIssueOverlay();
+        void _RunGitHubActionAsync(const std::wstring& busyText, std::function<bool(std::wstring& outError)> work, bool refreshAfter = true);
+        void _SpinUpAgentForGitHubItem(const GitHubCliHelper::GhItem& item);
+        void _EnsureOpenGitHubCacheForRepo(const std::wstring& repoSlug, bool forceRefresh = false);
+        void _CollectOpenRefsForTab(const winrt::com_ptr<Tab>& tabPtr,
+                                    std::vector<GitHubCliHelper::GhItem>& outOpenPrs,
+                                    std::vector<GitHubCliHelper::GhItem>& outOpenIssues);
 
         void _OnDispatchCommandRequested(const IInspectable& sender, const Microsoft::Terminal::Settings::Model::Command& command);
         void _OnCommandLineExecutionRequested(const IInspectable& sender, const winrt::hstring& commandLine);

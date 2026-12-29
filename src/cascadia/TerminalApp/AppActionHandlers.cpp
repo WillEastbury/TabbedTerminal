@@ -713,7 +713,8 @@ namespace winrt::TerminalApp::implementation
                 _tabColorPicker = winrt::make<ColorPickupFlyout>();
             }
 
-            activeTab->AttachColorPicker(_tabColorPicker);
+            const auto anchor = _IsVerticalTabMode() ? _GetVerticalTabAnchor(activeTab) : nullptr;
+            activeTab->AttachColorPicker(_tabColorPicker, anchor);
         }
         args.Handled(true);
     }
@@ -747,9 +748,31 @@ namespace winrt::TerminalApp::implementation
     {
         if (const auto activeTab{ _senderOrFocusedTab(sender) })
         {
-            activeTab->ActivateTabRenamer();
+            if (_IsVerticalTabMode())
+            {
+                _ShowTabRenameMetadataDialog(activeTab);
+            }
+            else
+            {
+                activeTab->ActivateTabRenamer();
+            }
         }
         args.Handled(true);
+    }
+
+    void TerminalPage::_HandleSetTabMetadata(const IInspectable& sender,
+                                             const ActionEventArgs& args)
+    {
+        if (const auto& realArgs = args.ActionArgs().try_as<SetTabMetadataArgs>())
+        {
+            if (const auto activeTab{ _senderOrFocusedTab(sender) })
+            {
+                activeTab->SetTabMetadata(realArgs.Issue(), realArgs.WorkingFolder(), realArgs.AgentCommand(), realArgs.GroupName());
+            }
+            args.Handled(true);
+            return;
+        }
+        args.Handled(false);
     }
 
     void TerminalPage::_HandleExecuteCommandline(const IInspectable& /*sender*/,

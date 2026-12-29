@@ -9,7 +9,8 @@ set "CMDFILE=%TEMP%\wt-launcher-cmd-%TOKEN%.txt"
 set "WT_LAUNCHER_CMDFILE=%CMDFILE%"
 
 :: Path to TabbedTerminal's wtd.exe for opening special tabs
-set "WTD=C:\source\terminal\src\cascadia\CascadiaPackage\bin\x64\Debug\AppX\wtd.exe"
+set "WTD=C:\source\tabbedterminal\src\cascadia\CascadiaPackage\bin\x64\Release\wtd.exe"
+if not exist "!WTD!" set "WTD=C:\source\tabbedterminal\src\cascadia\CascadiaPackage\bin\x64\Debug\AppX\wtd.exe"
 
 :: Run the TUI launcher
 "%~dp0wt-launcher.exe" 2>nul

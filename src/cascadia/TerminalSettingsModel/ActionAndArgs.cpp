@@ -32,6 +32,7 @@ static constexpr std::string_view OpenTabColorPickerKey{ "openTabColorPicker" };
 static constexpr std::string_view PasteTextKey{ "paste" };
 static constexpr std::string_view PrevTabKey{ "prevTab" };
 static constexpr std::string_view RenameTabKey{ "renameTab" };
+static constexpr std::string_view SetTabMetadataKey{ "setTabMetadata" };
 static constexpr std::string_view OpenTabRenamerKey{ "openTabRenamer" };
 static constexpr std::string_view ResetFontSizeKey{ "resetFontSize" };
 static constexpr std::string_view ResizePaneKey{ "resizePane" };

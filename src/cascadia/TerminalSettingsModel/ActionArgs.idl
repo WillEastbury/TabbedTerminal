@@ -314,6 +314,15 @@ namespace Microsoft.Terminal.Settings.Model
         String Title { get; };
     };
 
+    [default_interface] runtimeclass SetTabMetadataArgs : IActionArgs, IActionArgsDescriptorAccess
+    {
+        SetTabMetadataArgs(String issue, String workingFolder, String agentCommand, String groupName);
+        String Issue { get; };
+        String WorkingFolder { get; };
+        String AgentCommand { get; };
+        String GroupName { get; };
+    };
+
     [default_interface] runtimeclass ExecuteCommandlineArgs : IActionArgs, IActionArgsDescriptorAccess
     {
         ExecuteCommandlineArgs(String commandline);

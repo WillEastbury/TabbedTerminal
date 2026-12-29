@@ -25,100 +25,433 @@
         <Grid x:Name="VerticalTabSidebar"
               Grid.Column="0"
               MinWidth="48"
-              Width="200"
-              MaxWidth="400"
+              Width="260"
+              MaxWidth="600"
               Background="{ThemeResource TabViewBackground}">
             <Grid.RowDefinitions>
+                <RowDefinition Height="Auto" />
+                <RowDefinition Height="Auto" />
                 <RowDefinition Height="*" />
-                <RowDefinition Height="Auto" />
-                <RowDefinition Height="Auto" />
-                <RowDefinition Height="Auto" />
-                <RowDefinition Height="Auto" />
                 <RowDefinition Height="Auto" />
                 <RowDefinition Height="Auto" />
             </Grid.RowDefinitions>
 
+            <!-- Mode switcher: Tabs | GitHub | PIOS -->
+            <Grid Grid.Row="0"
+                  Margin="4,4,4,2"
+                  ColumnSpacing="3">
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="*" />
+                    <ColumnDefinition Width="*" />
+                    <ColumnDefinition Width="*" />
+                </Grid.ColumnDefinitions>
+                <Button x:Name="SidebarTabsModeButton"
+                        Grid.Column="0"
+                        HorizontalAlignment="Stretch"
+                        Padding="4,4"
+                        MinHeight="26"
+                        Click="_OnSidebarTabsModeClick"
+                        ToolTipService.ToolTip="Show Tabs">
+                    <StackPanel Orientation="Horizontal" HorizontalAlignment="Center" Spacing="4">
+                        <TextBlock Text="&#xE7C3;"
+                                   FontFamily="{ThemeResource SymbolThemeFontFamily}"
+                                   FontSize="10.5" />
+                        <TextBlock Text="Tabs"
+                                   FontSize="10.5" />
+                    </StackPanel>
+                </Button>
+                <Button x:Name="SidebarGitHubModeButton"
+                        Grid.Column="1"
+                        HorizontalAlignment="Stretch"
+                        Padding="4,4"
+                        MinHeight="26"
+                        Click="_OnSidebarGitHubModeClick"
+                        ToolTipService.ToolTip="SmoofOS Pull Requests &amp; Issues (gh)">
+                    <StackPanel Orientation="Horizontal" HorizontalAlignment="Center" Spacing="4">
+                        <TextBlock Text="&#xE8F1;"
+                                   FontFamily="{ThemeResource SymbolThemeFontFamily}"
+                                   FontSize="10.5" />
+                        <TextBlock Text="GitHub"
+                                   FontSize="10.5" />
+                    </StackPanel>
+                </Button>
+                <Button x:Name="SidebarPiosModeButton"
+                        Grid.Column="2"
+                        HorizontalAlignment="Stretch"
+                        Padding="4,4"
+                        MinHeight="26"
+                        Click="_OnSidebarPiosModeClick"
+                        ToolTipService.ToolTip="PIOS Cluster Nodes (192.168.0.200–210)">
+                    <StackPanel Orientation="Horizontal" HorizontalAlignment="Center" Spacing="4">
+                        <TextBlock Text="&#xE839;"
+                                   FontFamily="{ThemeResource SymbolThemeFontFamily}"
+                                   FontSize="10.5" />
+                        <TextBlock Text="PIOS"
+                                   FontSize="10.5" />
+                    </StackPanel>
+                </Button>
+            </Grid>
+
+            <!-- Grouping / Ordering toolbar -->
+            <Grid x:Name="SidebarTabsToolbar"
+                  Grid.Row="1"
+                  Margin="4,2,4,2">
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="*" />
+                    <ColumnDefinition Width="*" />
+                    <ColumnDefinition Width="Auto" />
+                </Grid.ColumnDefinitions>
+                <ComboBox x:Name="SidebarGroupByCombo"
+                          Grid.Column="0"
+                          HorizontalAlignment="Stretch"
+                          Margin="0,0,3,0"
+                          FontSize="11"
+                          MinHeight="26"
+                          Padding="6,2"
+                          SelectionChanged="_OnSidebarGroupByChanged"
+                          ToolTipService.ToolTip="Group tabs">
+                    <ComboBoxItem Content="By Console" />
+                    <ComboBoxItem Content="By Swarm" />
+                    <ComboBoxItem Content="By Folder" />
+                    <ComboBoxItem Content="Flat" />
+                    <ComboBoxItem Content="Swarm → Issue" />
+                </ComboBox>
+                <ComboBox x:Name="SidebarSortByCombo"
+                          Grid.Column="1"
+                          HorizontalAlignment="Stretch"
+                          Margin="0,0,3,0"
+                          FontSize="11"
+                          MinHeight="26"
+                          Padding="6,2"
+                          SelectionChanged="_OnSidebarSortByChanged"
+                          ToolTipService.ToolTip="Order tabs">
+                    <ComboBoxItem Content="Manual" />
+                    <ComboBoxItem Content="Title" />
+                    <ComboBoxItem Content="Console" />
+                    <ComboBoxItem Content="Issue" />
+                    <ComboBoxItem Content="Folder" />
+                </ComboBox>
+                <Button x:Name="SidebarCollapseToggleButton"
+                        Grid.Column="2"
+                        Padding="6,4"
+                        MinWidth="26"
+                        MinHeight="26"
+                        Click="_OnSidebarCollapseToggleClick"
+                        Content="&#xE70D;"
+                        FontFamily="{ThemeResource SymbolThemeFontFamily}"
+                        FontSize="11"
+                        ToolTipService.ToolTip="Collapse / Expand All Groups" />
+            </Grid>
+
             <ListView x:Name="VerticalTabListView"
-                      Grid.Row="0"
+                      Grid.Row="2"
                       Padding="4"
                       SelectionMode="Single"
                       SelectionChanged="_OnVerticalTabSelectionChanged">
                 <ListView.ItemContainerStyle>
                     <Style TargetType="ListViewItem">
                         <Setter Property="HorizontalContentAlignment" Value="Stretch" />
-                        <Setter Property="Padding" Value="4,2" />
-                        <Setter Property="MinHeight" Value="32" />
+                        <Setter Property="Padding" Value="2,2" />
+                        <Setter Property="MinHeight" Value="30" />
                     </Style>
                 </ListView.ItemContainerStyle>
             </ListView>
 
-            <Button x:Name="VerticalNewTabButton"
-                    Grid.Row="1"
-                    Margin="4,4,4,2"
-                    Padding="8,6"
-                    HorizontalAlignment="Stretch"
-                    Click="_OnVerticalNewTabButtonClick"
-                    Content="&#xE710;"
-                    FontFamily="{ThemeResource SymbolThemeFontFamily}"
-                    FontSize="12" />
+            <!-- GitHub PRs & Issues tree panel -->
+            <Grid x:Name="GitHubSidebarPanel"
+                  Grid.Row="2"
+                  Visibility="Collapsed">
+                <Grid.RowDefinitions>
+                    <RowDefinition Height="Auto" />
+                    <RowDefinition Height="Auto" />
+                    <RowDefinition Height="Auto" />
+                    <RowDefinition Height="*" />
+                </Grid.RowDefinitions>
 
-            <!-- Copilot Session button -->
-            <Button x:Name="CopilotSessionButton"
-                    Grid.Row="2"
-                    Margin="4,2,4,2"
-                    Padding="8,6"
-                    HorizontalAlignment="Stretch"
-                    Click="_OnCopilotSessionPickerClick"
-                    ToolTipService.ToolTip="Resume Copilot Session">
-                <StackPanel Orientation="Horizontal" HorizontalAlignment="Center" Spacing="6">
-                    <TextBlock Text="&#xE943;"
-                               FontFamily="{ThemeResource SymbolThemeFontFamily}"
-                               FontSize="12" />
-                    <TextBlock Text="Sessions"
-                               FontSize="11" />
+                <Grid Grid.Row="0"
+                      Margin="4,2,4,2"
+                      ColumnSpacing="3">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="*" />
+                        <ColumnDefinition Width="Auto" />
+                        <ColumnDefinition Width="Auto" />
+                    </Grid.ColumnDefinitions>
+                    <ComboBox x:Name="GitHubRepoCombo"
+                              Grid.Column="0"
+                              HorizontalAlignment="Stretch"
+                              FontSize="11"
+                              MinHeight="26"
+                              Padding="6,2"
+                              SelectionChanged="_OnGitHubRepoChanged"
+                              ToolTipService.ToolTip="GitHub repository" />
+                    <Button x:Name="GitHubRefreshButton"
+                            Grid.Column="1"
+                            Padding="6,4"
+                            MinWidth="26"
+                            MinHeight="26"
+                            Click="_OnGitHubRefreshClick"
+                            Content="&#xE72C;"
+                            FontFamily="{ThemeResource SymbolThemeFontFamily}"
+                            FontSize="11"
+                            ToolTipService.ToolTip="Refresh PRs &amp; Issues" />
+                    <Button x:Name="GitHubNewIssueButton"
+                            Grid.Column="2"
+                            Padding="6,4"
+                            MinWidth="26"
+                            MinHeight="26"
+                            Click="_OnGitHubNewIssueClick"
+                            Content="&#xE710;"
+                            FontFamily="{ThemeResource SymbolThemeFontFamily}"
+                            FontSize="11"
+                            ToolTipService.ToolTip="New GitHub Issue" />
+                </Grid>
+
+                <Grid Grid.Row="1"
+                      Margin="4,0,4,2"
+                      ColumnSpacing="3">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="*" />
+                        <ColumnDefinition Width="Auto" />
+                    </Grid.ColumnDefinitions>
+                    <TextBox x:Name="GitHubSearchBox"
+                             Grid.Column="0"
+                             FontSize="11"
+                             MinHeight="26"
+                             Padding="6,3"
+                             PlaceholderText="Filter PRs &amp; Issues..."
+                             TextChanged="_OnGitHubSearchChanged" />
+                    <ComboBox x:Name="GitHubStateCombo"
+                              Grid.Column="1"
+                              FontSize="11"
+                              MinHeight="26"
+                              MinWidth="68"
+                              Padding="6,2"
+                              SelectionChanged="_OnGitHubStateChanged"
+                              ToolTipService.ToolTip="Filter state">
+                        <ComboBoxItem Content="Open" />
+                        <ComboBoxItem Content="All" />
+                        <ComboBoxItem Content="Closed" />
+                    </ComboBox>
+                </Grid>
+
+                <StackPanel Grid.Row="2"
+                            Orientation="Horizontal"
+                            Spacing="6"
+                            Margin="6,2,6,2">
+                    <mux:ProgressRing x:Name="GitHubLoadingRing"
+                                      Width="12"
+                                      Height="12"
+                                      IsActive="False"
+                                      Visibility="Collapsed" />
+                    <TextBlock x:Name="GitHubStatusText"
+                               FontSize="10.5"
+                               Opacity="0.72"
+                               TextTrimming="CharacterEllipsis"
+                               Text="Click Refresh to load"
+                               VerticalAlignment="Center" />
                 </StackPanel>
-            </Button>
 
-            <Button x:Name="VerticalSettingsButton"
-                    Grid.Row="3"
-                    Margin="4,2,4,2"
-                    Padding="8,6"
-                    HorizontalAlignment="Stretch"
-                    Content="&#xE713;"
-                    FontFamily="{ThemeResource SymbolThemeFontFamily}"
-                    FontSize="12" />
+                <ListView x:Name="GitHubTreeListView"
+                          Grid.Row="3"
+                          Padding="4"
+                          SelectionMode="None">
+                    <ListView.ItemContainerStyle>
+                        <Style TargetType="ListViewItem">
+                            <Setter Property="HorizontalContentAlignment" Value="Stretch" />
+                            <Setter Property="Padding" Value="1,1" />
+                            <Setter Property="MinHeight" Value="24" />
+                        </Style>
+                    </ListView.ItemContainerStyle>
+                </ListView>
+            </Grid>
 
-            <Button x:Name="UpdateRestartButton"
-                    Grid.Row="4"
-                    Margin="4,2,4,2"
-                    Padding="8,6"
-                    HorizontalAlignment="Stretch"
-                    Click="_OnUpdateRestartClick"
-                    ToolTipService.ToolTip="Rebuild &amp; Restart">
-                <StackPanel Orientation="Horizontal" HorizontalAlignment="Center" Spacing="6">
-                    <TextBlock Text="&#xE72C;"
-                               FontFamily="{ThemeResource SymbolThemeFontFamily}"
-                               FontSize="12" />
-                    <TextBlock Text="Update"
-                               FontSize="11" />
+            <!-- PIOS Development Cluster panel (192.168.0.200-210) -->
+            <Grid x:Name="PiosSidebarPanel"
+                  Grid.Row="2"
+                  Visibility="Collapsed">
+                <Grid.RowDefinitions>
+                    <RowDefinition Height="Auto" />
+                    <RowDefinition Height="Auto" />
+                    <RowDefinition Height="*" />
+                </Grid.RowDefinitions>
+
+                <Grid Grid.Row="0"
+                      Margin="6,2,4,2"
+                      ColumnSpacing="4">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="*" />
+                        <ColumnDefinition Width="Auto" />
+                        <ColumnDefinition Width="Auto" />
+                    </Grid.ColumnDefinitions>
+                    <TextBlock Grid.Column="0"
+                               Text="192.168.0.200–210"
+                               FontSize="11"
+                               FontWeight="SemiBold"
+                               VerticalAlignment="Center"
+                               Opacity="0.85" />
+                    <CheckBox x:Name="PiosOnlineOnlyCheck"
+                              Grid.Column="1"
+                              Content="Online"
+                              FontSize="10.5"
+                              MinWidth="0"
+                              Margin="0,0,2,0"
+                              Checked="_OnPiosOnlineOnlyToggled"
+                              Unchecked="_OnPiosOnlineOnlyToggled"
+                              ToolTipService.ToolTip="Show online nodes only" />
+                    <Button x:Name="PiosRefreshButton"
+                            Grid.Column="2"
+                            Padding="6,4"
+                            MinWidth="26"
+                            MinHeight="26"
+                            Click="_OnPiosRefreshClick"
+                            Content="&#xE72C;"
+                            FontFamily="{ThemeResource SymbolThemeFontFamily}"
+                            FontSize="11"
+                            ToolTipService.ToolTip="Scan PIOS nodes" />
+                </Grid>
+
+                <StackPanel Grid.Row="1"
+                            Orientation="Horizontal"
+                            Spacing="6"
+                            Margin="6,1,6,2">
+                    <mux:ProgressRing x:Name="PiosLoadingRing"
+                                      Width="12"
+                                      Height="12"
+                                      IsActive="False"
+                                      Visibility="Collapsed" />
+                    <TextBlock x:Name="PiosStatusText"
+                               FontSize="10.5"
+                               Opacity="0.72"
+                               TextTrimming="CharacterEllipsis"
+                               Text="Click Refresh to scan"
+                               VerticalAlignment="Center" />
                 </StackPanel>
-            </Button>
 
-            <Button x:Name="WebBrowserButton"
-                    Grid.Row="5"
-                    Margin="4,2,4,8"
-                    Padding="8,6"
-                    HorizontalAlignment="Stretch"
-                    Click="_OnWebBrowserButtonClick"
-                    ToolTipService.ToolTip="Open Web Tab">
-                <StackPanel Orientation="Horizontal" HorizontalAlignment="Center" Spacing="6">
-                    <TextBlock Text="&#xE774;"
-                               FontFamily="{ThemeResource SymbolThemeFontFamily}"
-                               FontSize="12" />
-                    <TextBlock Text="Web"
-                               FontSize="11" />
-                </StackPanel>
-            </Button>
+                <ListView x:Name="PiosNodeListView"
+                          Grid.Row="2"
+                          Padding="4"
+                          SelectionMode="None">
+                    <ListView.ItemContainerStyle>
+                        <Style TargetType="ListViewItem">
+                            <Setter Property="HorizontalContentAlignment" Value="Stretch" />
+                            <Setter Property="Padding" Value="1,1" />
+                            <Setter Property="MinHeight" Value="24" />
+                        </Style>
+                    </ListView.ItemContainerStyle>
+                </ListView>
+            </Grid>
+
+            <!-- Compact action row 1: [+] [Agent] [Sessions] -->
+            <Grid Grid.Row="3"
+                  Margin="4,3,4,2"
+                  ColumnSpacing="3">
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="Auto" />
+                    <ColumnDefinition Width="*" />
+                    <ColumnDefinition Width="*" />
+                </Grid.ColumnDefinitions>
+                <Button x:Name="VerticalNewTabButton"
+                        Grid.Column="0"
+                        MinWidth="30"
+                        MinHeight="26"
+                        Padding="6,4"
+                        Click="_OnVerticalNewTabButtonClick"
+                        Content="&#xE710;"
+                        FontFamily="{ThemeResource SymbolThemeFontFamily}"
+                        FontSize="11"
+                        ToolTipService.ToolTip="New Tab" />
+                <Button x:Name="NewAgentButton"
+                        Grid.Column="1"
+                        MinHeight="26"
+                        Padding="4,4"
+                        HorizontalAlignment="Stretch"
+                        Click="_OnNewAgentButtonClick"
+                        ToolTipService.ToolTip="Launch New Agent in a C:\source\ Git Repo">
+                    <StackPanel Orientation="Horizontal" HorizontalAlignment="Center" Spacing="4">
+                        <TextBlock Text="&#xE99A;"
+                                   FontFamily="{ThemeResource SymbolThemeFontFamily}"
+                                   FontSize="11" />
+                        <TextBlock Text="Agent"
+                                   FontSize="10.5" />
+                    </StackPanel>
+                </Button>
+                <Button x:Name="CopilotSessionButton"
+                        Grid.Column="2"
+                        MinHeight="26"
+                        Padding="4,4"
+                        HorizontalAlignment="Stretch"
+                        Click="_OnCopilotSessionPickerClick"
+                        ToolTipService.ToolTip="Resume Agent Session (Grok, Antigravity, OpenCode, Codex, Copilot, Claude)">
+                    <StackPanel Orientation="Horizontal" HorizontalAlignment="Center" Spacing="4">
+                        <TextBlock Text="&#xE943;"
+                                   FontFamily="{ThemeResource SymbolThemeFontFamily}"
+                                   FontSize="11" />
+                        <TextBlock Text="Sessions"
+                                   FontSize="10.5" />
+                    </StackPanel>
+                </Button>
+            </Grid>
+
+            <!-- Compact action row 2: [Web] [ChatGPT] [↻] [⚙] -->
+            <Grid Grid.Row="4"
+                  Margin="4,0,4,5"
+                  ColumnSpacing="3">
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="*" />
+                    <ColumnDefinition Width="*" />
+                    <ColumnDefinition Width="Auto" />
+                    <ColumnDefinition Width="Auto" />
+                </Grid.ColumnDefinitions>
+                <Button x:Name="WebBrowserButton"
+                        Grid.Column="0"
+                        MinHeight="26"
+                        Padding="4,4"
+                        HorizontalAlignment="Stretch"
+                        Click="_OnWebBrowserButtonClick"
+                        ToolTipService.ToolTip="Open Web Tab">
+                    <StackPanel Orientation="Horizontal" HorizontalAlignment="Center" Spacing="4">
+                        <TextBlock Text="&#xE774;"
+                                   FontFamily="{ThemeResource SymbolThemeFontFamily}"
+                                   FontSize="11" />
+                        <TextBlock Text="Web"
+                                   FontSize="10.5" />
+                    </StackPanel>
+                </Button>
+                <Button x:Name="ChatGptButton"
+                        Grid.Column="1"
+                        MinHeight="26"
+                        Padding="4,4"
+                        HorizontalAlignment="Stretch"
+                        Click="_OnChatGptButtonClick"
+                        ToolTipService.ToolTip="Open ChatGPT (www.chatgpt.com) in a terminal tab">
+                    <StackPanel Orientation="Horizontal" HorizontalAlignment="Center" Spacing="4">
+                        <TextBlock Text="&#xE8BD;"
+                                   FontFamily="{ThemeResource SymbolThemeFontFamily}"
+                                   FontSize="11" />
+                        <TextBlock Text="ChatGPT"
+                                   FontSize="10.5" />
+                    </StackPanel>
+                </Button>
+                <Button x:Name="UpdateRestartButton"
+                        Grid.Column="2"
+                        MinWidth="30"
+                        MinHeight="26"
+                        Padding="6,4"
+                        Click="_OnUpdateRestartClick"
+                        Content="&#xE72C;"
+                        FontFamily="{ThemeResource SymbolThemeFontFamily}"
+                        FontSize="11"
+                        ToolTipService.ToolTip="Rebuild &amp; Restart" />
+                <Button x:Name="VerticalSettingsButton"
+                        Grid.Column="3"
+                        MinWidth="30"
+                        MinHeight="26"
+                        Padding="6,4"
+                        Content="&#xE713;"
+                        FontFamily="{ThemeResource SymbolThemeFontFamily}"
+                        FontSize="11"
+                        ToolTipService.ToolTip="Settings" />
+            </Grid>
         </Grid>
 
         <!-- Resize grip between sidebar and content -->
@@ -148,6 +481,36 @@
 
             <StackPanel Grid.Row="1"
                         Background="{ThemeResource ApplicationPageBackgroundThemeBrush}">
+                <!-- Quick-Prompt Keystroke Injection Bar -->
+                <Border x:Name="QuickPromptBar"
+                        Padding="6,3"
+                        BorderThickness="0,0,0,1"
+                        BorderBrush="{ThemeResource DividerStrokeColorDefaultBrush}"
+                        Background="{ThemeResource TabViewBackground}">
+                    <Grid ColumnSpacing="4">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*" />
+                            <ColumnDefinition Width="Auto" />
+                        </Grid.ColumnDefinitions>
+                        <ScrollViewer Grid.Column="0"
+                                      HorizontalScrollBarVisibility="Auto"
+                                      VerticalScrollBarVisibility="Disabled">
+                            <StackPanel x:Name="QuickPromptButtonsPanel"
+                                        Orientation="Horizontal"
+                                        Spacing="4" />
+                        </ScrollViewer>
+                        <Button x:Name="AddQuickPromptButton"
+                                Grid.Column="1"
+                                Padding="6,3"
+                                MinWidth="26"
+                                MinHeight="24"
+                                Click="_OnAddQuickPromptClick"
+                                Content="&#xE710;"
+                                FontFamily="{ThemeResource SymbolThemeFontFamily}"
+                                FontSize="11"
+                                ToolTipService.ToolTip="Add Quick Prompt Template" />
+                    </Grid>
+                </Border>
                 <mux:InfoBar x:Name="KeyboardServiceWarningInfoBar"
                              x:Load="False"
                              CornerRadius="0"
@@ -424,5 +787,13 @@
                 </mux:TeachingTip.Content>
             </mux:TeachingTip>
         </Grid>
+
+        <!-- In-tree modal overlay for dialogs with TextBox input (XAML Islands ContentDialog swallows TextBox keypresses) -->
+        <Grid x:Name="ModalOverlayHost"
+              Grid.ColumnSpan="3"
+              Visibility="Collapsed"
+              Background="#88000000"
+              HorizontalAlignment="Stretch"
+              VerticalAlignment="Stretch" />
     </Grid>
 </Page>

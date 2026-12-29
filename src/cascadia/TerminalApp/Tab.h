@@ -6,6 +6,8 @@
 #include "ColorPickupFlyout.h"
 #include "Tab.h"
 #include "Tab.g.h"
+#include <atomic>
+#include <mutex>
 
 // fwdecl unittest classes
 namespace TerminalAppLocalTests
@@ -35,7 +37,8 @@ namespace winrt::TerminalApp::implementation
         std::shared_ptr<Pane> DetachPane();
         void AttachPane(std::shared_ptr<Pane> pane);
 
-        void AttachColorPicker(winrt::TerminalApp::ColorPickupFlyout& colorPicker);
+        void AttachColorPicker(winrt::TerminalApp::ColorPickupFlyout& colorPicker,
+                               winrt::Windows::UI::Xaml::FrameworkElement anchor = nullptr);
 
         std::pair<std::shared_ptr<Pane>, std::shared_ptr<Pane>> SplitPane(winrt::Microsoft::Terminal::Settings::Model::SplitDirection splitType,
                                                                           const float splitSize,
@@ -69,6 +72,74 @@ namespace winrt::TerminalApp::implementation
         winrt::hstring GetTabText() const;
         void ResetTabText();
         void ActivateTabRenamer();
+
+        void SetTabMetadata(winrt::hstring issue, winrt::hstring workingFolder, winrt::hstring agentCommand, winrt::hstring groupName = L"");
+        void ResetTabMetadata();
+        winrt::hstring GetWorkingIssue() const;
+        winrt::hstring GetWorkingFolderOverride() const;
+        winrt::hstring GetAgentCommandOverride() const;
+        winrt::hstring GetGroupName() const;
+        void SetGroupName(winrt::hstring groupName);
+        void SetBoundAgentSession(std::wstring_view agentShort, std::wstring_view sessionId, bool yolo);
+        void SetManagedAgent(bool managed) noexcept { _isManagedAgent = managed; }
+        bool IsManagedAgent() const noexcept { return _isManagedAgent; }
+        const std::wstring& GetBoundAgentShort() const noexcept { return _boundAgentShort; }
+        const std::wstring& GetBoundSessionId() const noexcept { return _boundSessionId; }
+        bool GetBoundSessionYolo() const noexcept { return _boundSessionYolo; }
+        bool UpdateLiveTelemetry(std::wstring_view model,
+                                 std::wstring_view gitBranch,
+                                 bool isWorktree,
+                                 std::wstring_view worktreeName,
+                                 std::wstring_view liveFolder,
+                                 std::wstring_view repoSlug = {});
+        std::wstring GetLiveRepoSlug() const;
+        winrt::hstring GetLiveModel() const noexcept { return _liveModel; }
+        winrt::hstring GetLiveGitBranch() const noexcept { return _liveGitBranch; }
+        bool GetLiveIsWorktree() const noexcept { return _liveIsWorktree; }
+        winrt::hstring GetLiveWorktreeName() const noexcept { return _liveWorktreeName; }
+        winrt::hstring GetLiveWorkingFolder() const noexcept { return _liveWorkingFolder; }
+        struct TabGitFileChange
+        {
+            std::wstring statusCode;
+            std::wstring path;
+            bool untracked{ false };
+            bool operator==(const TabGitFileChange& o) const = default;
+        };
+        bool UpdateLiveGitChanges(int trackedCount, int untrackedCount, std::vector<TabGitFileChange> files);
+        int GetLiveTrackedChanges() const noexcept { return _liveTrackedChanges; }
+        int GetLiveUntrackedChanges() const noexcept { return _liveUntrackedChanges; }
+        const std::vector<TabGitFileChange>& GetLiveChangedFiles() const noexcept { return _liveChangedFiles; }
+        enum class AgentTurnState : int
+        {
+            None = 0,
+            Working = 1,
+            Completed = 2,
+            WaitingOnUser = 3
+        };
+        uint64_t GetLastPtyOutputTick() const noexcept { return _lastPtyOutputTick.load(std::memory_order_relaxed); }
+        bool GetPtyLooksWaiting() const noexcept { return _ptyLooksWaiting.load(std::memory_order_relaxed); }
+        AgentTurnState GetLiveTurnState() const noexcept { return _liveTurnState; }
+        bool SetLiveTurnState(AgentTurnState state);
+        struct TabGitHubRef
+        {
+            bool isPr{ false };
+            int number{ 0 };
+            std::wstring repoSlug;
+            bool isExplicitRepo{ false };
+        };
+        static void SetGitHubRefCaptureEnabled(bool enabled) noexcept { s_refCaptureEnabled.store(enabled, std::memory_order_relaxed); }
+        static bool IsGitHubRefCaptureEnabled() noexcept { return s_refCaptureEnabled.load(std::memory_order_relaxed); }
+        std::vector<TabGitHubRef> GetCapturedGitHubRefs() const;
+        bool AddCapturedGitHubRef(bool isPr, int number, std::wstring_view repoSlug, bool isExplicitRepo = false);
+        bool RemoveCapturedGitHubRef(bool isPr, int number);
+        bool AcknowledgeGitHubRef(int number);
+        bool AcknowledgeAllGitHubRefs(const std::vector<int>& numbers);
+        void ResetAcknowledgedGitHubRefs();
+        void ScanTextForGitHubRefs(std::wstring_view text, std::wstring_view defaultRepoSlug = L"WillEastbury/SmoofOS");
+        winrt::hstring GetEffectiveWorkingFolder() const;
+        winrt::hstring GetEffectiveAgentCommand() const;
+        static winrt::hstring NormalizeIssueLabel(std::wstring_view raw);
+        static winrt::hstring FormatShortFolder(std::wstring_view path);
 
         std::optional<winrt::Windows::UI::Color> GetTabColor();
         void SetRuntimeTabColor(const winrt::Windows::UI::Color& color);
@@ -122,6 +193,9 @@ namespace winrt::TerminalApp::implementation
         til::typed_event<TerminalApp::Tab, IInspectable> ActivePaneChanged;
         til::event<winrt::delegate<>> TabRaiseVisualBell;
         til::typed_event<IInspectable, IInspectable> TaskbarProgressChanged;
+        til::event<winrt::delegate<>> TabColorChanged;
+        til::event<winrt::delegate<>> TabMetadataChanged;
+        til::event<winrt::delegate<>> TabGitHubRefsChanged;
 
         // The TabViewIndex is the index this Tab object resides in TerminalPage's _tabs vector.
         WINRT_PROPERTY(uint32_t, TabViewIndex, 0);
@@ -189,6 +263,7 @@ namespace winrt::TerminalApp::implementation
             winrt::Microsoft::Terminal::Control::TermControl::StringSent_revoker StringSent;
 
             winrt::TerminalApp::TerminalPaneContent::RestartTerminalRequested_revoker RestartTerminalRequested;
+            winrt::Microsoft::Terminal::TerminalConnection::ITerminalConnection::TerminalOutput_revoker TerminalOutput;
         };
         std::unordered_map<uint32_t, ContentEventTokens> _contentEvents;
 
@@ -202,6 +277,36 @@ namespace winrt::TerminalApp::implementation
         bool _changingActivePane{ false };
 
         winrt::hstring _runtimeTabText{};
+        winrt::hstring _workingIssue{};
+        winrt::hstring _workingFolderOverride{};
+        winrt::hstring _agentCommandOverride{};
+        winrt::hstring _groupName{};
+        std::wstring _boundAgentShort{};
+        std::wstring _boundSessionId{};
+        bool _boundSessionYolo{ true };
+        bool _isManagedAgent{ false };
+        winrt::hstring _liveModel{};
+        winrt::hstring _liveGitBranch{};
+        bool _liveIsWorktree{ false };
+        winrt::hstring _liveWorktreeName{};
+        winrt::hstring _liveWorkingFolder{};
+        int _liveTrackedChanges{ 0 };
+        int _liveUntrackedChanges{ 0 };
+        std::vector<TabGitFileChange> _liveChangedFiles;
+        mutable std::mutex _ghRefsMutex;
+        std::wstring _liveRepoSlug;
+        std::vector<TabGitHubRef> _capturedGitHubRefs;
+        std::unordered_set<int> _ackedGitHubNumbers;
+        inline static std::atomic<bool> s_refCaptureEnabled{ false };
+        std::wstring _ptyScanTail;
+        std::atomic<uint64_t> _lastPtyOutputTick{ 0 };
+        std::atomic<bool> _ptyLooksWaiting{ false };
+        AgentTurnState _liveTurnState{ AgentTurnState::None };
+        mutable bool _batParsed{ false };
+        mutable std::wstring _batParsedSource{};
+        mutable std::wstring _batDetectedCommand{};
+        mutable std::wstring _batDetectedFolder{};
+        void _EnsureBatMetadataParsed() const;
         bool _inRename{ false };
         winrt::Windows::UI::Xaml::Controls::TextBox::LayoutUpdated_revoker _tabRenameBoxLayoutUpdatedRevoker;
 

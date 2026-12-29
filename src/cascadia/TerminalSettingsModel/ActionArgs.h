@@ -25,6 +25,7 @@
 #include "SetColorSchemeArgs.g.h"
 #include "SetTabColorArgs.g.h"
 #include "RenameTabArgs.g.h"
+#include "SetTabMetadataArgs.g.h"
 #include "ExecuteCommandlineArgs.g.h"
 #include "CloseOtherTabsArgs.g.h"
 #include "CloseTabsAfterArgs.g.h"
@@ -171,6 +172,13 @@ protected:                                                                  \
 ////////////////////////////////////////////////////////////////////////////////
 #define RENAME_TAB_ARGS(X) \
     X(winrt::hstring, Title, "title", false, ArgTypeHint::None, L"")
+
+////////////////////////////////////////////////////////////////////////////////
+#define SET_TAB_METADATA_ARGS(X)                                                     \
+    X(winrt::hstring, Issue, "issue", false, ArgTypeHint::None, L"")                 \
+    X(winrt::hstring, WorkingFolder, "workingFolder", false, ArgTypeHint::None, L"") \
+    X(winrt::hstring, AgentCommand, "agentCommand", false, ArgTypeHint::None, L"")   \
+    X(winrt::hstring, GroupName, "groupName", false, ArgTypeHint::None, L"")
 
 ////////////////////////////////////////////////////////////////////////////////
 #define EXECUTE_COMMANDLINE_ARGS(X) \
@@ -908,6 +916,8 @@ namespace winrt::Microsoft::Terminal::Settings::Model::implementation
 
     ACTION_ARGS_STRUCT(RenameTabArgs, RENAME_TAB_ARGS);
 
+    ACTION_ARGS_STRUCT(SetTabMetadataArgs, SET_TAB_METADATA_ARGS);
+
     ACTION_ARGS_STRUCT(ExecuteCommandlineArgs, EXECUTE_COMMANDLINE_ARGS);
 
     ACTION_ARGS_STRUCT(CloseOtherTabsArgs, CLOSE_OTHER_TABS_ARGS);
@@ -1051,6 +1061,7 @@ namespace winrt::Microsoft::Terminal::Settings::Model::factory_implementation
     BASIC_FACTORY(MovePaneArgs);
     BASIC_FACTORY(SetTabColorArgs);
     BASIC_FACTORY(RenameTabArgs);
+    BASIC_FACTORY(SetTabMetadataArgs);
     BASIC_FACTORY(SwapPaneArgs);
     BASIC_FACTORY(SendInputArgs);
     BASIC_FACTORY(SplitPaneArgs);

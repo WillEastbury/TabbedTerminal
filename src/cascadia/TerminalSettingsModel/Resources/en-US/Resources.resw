@@ -426,6 +426,9 @@
     <value>Set tab color to {0}</value>
     <comment>{0} will be replaced with a color, displayed in hexadecimal (#RRGGBB) notation.</comment>
   </data>
+  <data name="SetTabMetadataCommandKey" xml:space="preserve">
+    <value>Set tab metadata</value>
+  </data>
   <data name="SplitHorizontalCommandKey" xml:space="preserve">
     <value>Split pane horizontally</value>
   </data>
@@ -979,5 +982,17 @@
   </data>
   <data name="SplitSizeActionArgumentLocalized" xml:space="preserve">
     <value>Split size</value>
+  </data>
+  <data name="IssueActionArgumentLocalized" xml:space="preserve">
+    <value>Issue</value>
+  </data>
+  <data name="WorkingFolderActionArgumentLocalized" xml:space="preserve">
+    <value>Working folder</value>
+  </data>
+  <data name="AgentCommandActionArgumentLocalized" xml:space="preserve">
+    <value>Agent command</value>
+  </data>
+  <data name="GroupNameActionArgumentLocalized" xml:space="preserve">
+    <value>Group / Swarm</value>
   </data>
 </root>

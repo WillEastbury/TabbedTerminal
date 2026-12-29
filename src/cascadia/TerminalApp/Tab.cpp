@@ -2,8 +2,12 @@
 // Licensed under the MIT license.
 
 #include "pch.h"
+#include <algorithm>
+#include <cwctype>
+#include <filesystem>
 #include "ColorPickupFlyout.h"
 #include "Tab.h"
+#include "AgentSessionEnumerator.h"
 #include "SettingsPaneContent.h"
 #include "Tab.g.cpp"
 #include "Utils.h"
@@ -579,6 +583,17 @@ namespace winrt::TerminalApp::implementation
             state.args.emplace_back(std::move(renameTabAction));
         }
 
+        if (!_workingIssue.empty() || !_workingFolderOverride.empty() || !_agentCommandOverride.empty() || !_groupName.empty())
+        {
+            ActionAndArgs setMetaAction{};
+            setMetaAction.Action(ShortcutAction::SetTabMetadata);
+
+            SetTabMetadataArgs metaArgs{ _workingIssue, _workingFolderOverride, _agentCommandOverride, _groupName };
+            setMetaAction.Args(metaArgs);
+
+            state.args.emplace_back(std::move(setMetaAction));
+        }
+
         // If we only have one arg, we only have 1 pane so we don't need any
         // special focus logic
         if (state.args.size() > 1 && state.focusedPaneId.has_value())
@@ -782,11 +797,21 @@ namespace winrt::TerminalApp::implementation
     // - colorPicker: The color picker that we should attach to ourselves
     // Return Value:
     // - <none>
-    void Tab::AttachColorPicker(TerminalApp::ColorPickupFlyout& colorPicker)
+    void Tab::AttachColorPicker(TerminalApp::ColorPickupFlyout& colorPicker,
+                                WUX::FrameworkElement anchor)
     {
         ASSERT_UI_THREAD();
 
         auto weakThis{ get_weak() };
+
+        // Revoke any previous subscriptions before re-attaching (prevents double-firing or dangling tokens).
+        if (_tabColorPickup)
+        {
+            _tabColorPickup.ColorSelected(_colorSelectedToken);
+            _tabColorPickup.ColorCleared(_colorClearedToken);
+            _tabColorPickup.Closed(_pickerClosedToken);
+            _tabColorPickup = nullptr;
+        }
 
         _tabColorPickup = colorPicker;
 
@@ -807,14 +832,17 @@ namespace winrt::TerminalApp::implementation
         _pickerClosedToken = _tabColorPickup.Closed([weakThis](auto&&, auto&&) {
             if (auto tab{ weakThis.get() })
             {
-                tab->_tabColorPickup.ColorSelected(tab->_colorSelectedToken);
-                tab->_tabColorPickup.ColorCleared(tab->_colorClearedToken);
-                tab->_tabColorPickup.Closed(tab->_pickerClosedToken);
-                tab->_tabColorPickup = nullptr;
+                if (tab->_tabColorPickup)
+                {
+                    tab->_tabColorPickup.ColorSelected(tab->_colorSelectedToken);
+                    tab->_tabColorPickup.ColorCleared(tab->_colorClearedToken);
+                    tab->_tabColorPickup.Closed(tab->_pickerClosedToken);
+                    tab->_tabColorPickup = nullptr;
+                }
             }
         });
 
-        _tabColorPickup.ShowAt(TabViewItem());
+        _tabColorPickup.ShowAt(anchor ? anchor : TabViewItem());
     }
 
     // Method Description:
@@ -970,6 +998,111 @@ namespace winrt::TerminalApp::implementation
         _activePane->Close();
     }
 
+    namespace
+    {
+        std::wstring_view trimWs(std::wstring_view sv)
+        {
+            while (!sv.empty() && std::iswspace(sv.front()))
+            {
+                sv.remove_prefix(1);
+            }
+            while (!sv.empty() && std::iswspace(sv.back()))
+            {
+                sv.remove_suffix(1);
+            }
+            return sv;
+        }
+
+        std::wstring toLowerW(std::wstring_view sv)
+        {
+            std::wstring out(sv);
+            std::transform(out.begin(), out.end(), out.begin(), [](wchar_t ch) {
+                return static_cast<wchar_t>(std::towlower(ch));
+            });
+            return out;
+        }
+
+        std::wstring stripExtendedPrefix(std::wstring_view path)
+        {
+            if (path.size() >= 4 && path.substr(0, 4) == L"\\\\?\\")
+            {
+                return std::wstring(path.substr(4));
+            }
+            return std::wstring(path);
+        }
+
+        std::wstring stripQuotes(std::wstring_view sv)
+        {
+            sv = trimWs(sv);
+            if (sv.size() >= 2 && sv.front() == L'"' && sv.back() == L'"')
+            {
+                sv.remove_prefix(1);
+                sv.remove_suffix(1);
+            }
+            return std::wstring(sv);
+        }
+
+        std::wstring matchAgentName(std::wstring_view text)
+        {
+            const auto lower = toLowerW(text);
+            if (lower.find(L"grok") != std::wstring::npos)
+            {
+                return L"grok";
+            }
+            if (lower.find(L"antigravity") != std::wstring::npos ||
+                lower.find(L"agy.exe") != std::wstring::npos ||
+                lower == L"agy" ||
+                lower.find(L"agy ") != std::wstring::npos ||
+                lower.find(L"\\agy") != std::wstring::npos ||
+                lower.find(L"/agy") != std::wstring::npos)
+            {
+                return L"agy";
+            }
+            if (lower.find(L"opencode") != std::wstring::npos)
+            {
+                return L"opencode";
+            }
+            if (lower.find(L"codex") != std::wstring::npos)
+            {
+                return L"codex";
+            }
+            if (lower.find(L"copilot") != std::wstring::npos)
+            {
+                return L"copilot";
+            }
+            if (lower.find(L"claude") != std::wstring::npos)
+            {
+                return L"claude";
+            }
+            return {};
+        }
+
+        std::string readSmallFileRaw(const std::wstring& path)
+        {
+            HANDLE h = CreateFileW(path.c_str(),
+                                   GENERIC_READ,
+                                   FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                   nullptr,
+                                   OPEN_EXISTING,
+                                   FILE_FLAG_SEQUENTIAL_SCAN,
+                                   nullptr);
+            if (h == INVALID_HANDLE_VALUE)
+            {
+                return {};
+            }
+            std::string out;
+            char buf[4096];
+            DWORD rd = 0;
+            // Cap at 64 KB so a giant script can never slow down the UI thread.
+            while (out.size() < 65536 && ReadFile(h, buf, sizeof(buf), &rd, nullptr) && rd > 0)
+            {
+                out.append(buf, rd);
+            }
+            CloseHandle(h);
+            return out;
+        }
+    }
+
     void Tab::SetTabText(winrt::hstring title)
     {
         ASSERT_UI_THREAD();
@@ -991,6 +1124,713 @@ namespace winrt::TerminalApp::implementation
 
         _runtimeTabText = L"";
         UpdateTitle();
+    }
+
+    winrt::hstring Tab::NormalizeIssueLabel(std::wstring_view raw)
+    {
+        const auto trimmed = trimWs(raw);
+        if (trimmed.empty())
+        {
+            return {};
+        }
+        bool allDigits = true;
+        for (const wchar_t ch : trimmed)
+        {
+            if (ch < L'0' || ch > L'9')
+            {
+                allDigits = false;
+                break;
+            }
+        }
+        if (allDigits)
+        {
+            std::wstring result;
+            result.reserve(trimmed.size() + 1);
+            result.push_back(L'#');
+            result.append(trimmed);
+            return winrt::hstring{ result };
+        }
+        return winrt::hstring{ trimmed };
+    }
+
+    winrt::hstring Tab::FormatShortFolder(std::wstring_view rawPath)
+    {
+        auto path = stripExtendedPrefix(trimWs(rawPath));
+        std::replace(path.begin(), path.end(), L'/', L'\\');
+        while (path.size() > 3 && path.back() == L'\\')
+        {
+            path.pop_back();
+        }
+        if (path.empty())
+        {
+            return {};
+        }
+
+        const auto lastSlash = path.find_last_of(L'\\');
+        if (lastSlash == std::wstring::npos || lastSlash + 1 >= path.size())
+        {
+            return winrt::hstring{ path };
+        }
+
+        const std::wstring_view leaf{ path.data() + lastSlash + 1, path.size() - lastSlash - 1 };
+        const auto parentPath = std::wstring_view{ path.data(), lastSlash };
+        const auto prevSlash = parentPath.find_last_of(L'\\');
+        if (prevSlash != std::wstring_view::npos && prevSlash + 1 < parentPath.size())
+        {
+            const auto parentName = parentPath.substr(prevSlash + 1);
+            const auto parentLower = toLowerW(parentName);
+            const auto grandParentPath = parentPath.substr(0, prevSlash);
+            const auto gpSlash = grandParentPath.find_last_of(L'\\');
+            const auto grandParentName = (gpSlash != std::wstring_view::npos) ? grandParentPath.substr(gpSlash + 1) : grandParentPath;
+            const auto gpLower = toLowerW(grandParentName);
+
+            const bool isWorktreeParent = (gpLower == L"worktrees" || gpLower == L".worktrees") ||
+                                          (parentLower.size() >= 3 && parentLower.substr(parentLower.size() - 3) == L"-wt") ||
+                                          (parentLower == L"worktrees" || parentLower == L".worktrees");
+            if (isWorktreeParent)
+            {
+                std::wstring shortName;
+                shortName.reserve(parentName.size() + 1 + leaf.size());
+                shortName.append(parentName);
+                shortName.push_back(L'\\');
+                shortName.append(leaf);
+                return winrt::hstring{ shortName };
+            }
+        }
+
+        return winrt::hstring{ leaf };
+    }
+
+    void Tab::SetTabMetadata(winrt::hstring issue, winrt::hstring workingFolder, winrt::hstring agentCommand, winrt::hstring groupName)
+    {
+        ASSERT_UI_THREAD();
+
+        _workingIssue = NormalizeIssueLabel(issue);
+        _workingFolderOverride = winrt::hstring{ stripExtendedPrefix(trimWs(workingFolder)) };
+        _agentCommandOverride = winrt::hstring{ trimWs(agentCommand) };
+        _groupName = winrt::hstring{ trimWs(groupName) };
+        if (!_workingIssue.empty())
+        {
+            const std::wstring issStr{ _workingIssue };
+            const bool isPr = (toLowerW(issStr).find(L"pr") != std::wstring::npos);
+            const auto hashPos = issStr.find(L'#');
+            if (hashPos != std::wstring::npos)
+            {
+                const int num = _wtoi(issStr.c_str() + hashPos + 1);
+                if (num > 0)
+                {
+                    std::wstring defaultRepo = GetLiveRepoSlug();
+                    if (defaultRepo.empty())
+                    {
+                        defaultRepo = AgentSessionEnumerator::ReadGitCheckoutInfo(GetEffectiveWorkingFolder()).repoSlug;
+                    }
+                    if (defaultRepo.empty())
+                    {
+                        defaultRepo = L"WillEastbury/SmoofOS";
+                    }
+                    AddCapturedGitHubRef(isPr, num, defaultRepo, false);
+                }
+            }
+        }
+        _UpdateToolTip();
+        TabMetadataChanged.raise();
+    }
+
+    std::vector<Tab::TabGitHubRef> Tab::GetCapturedGitHubRefs() const
+    {
+        std::lock_guard<std::mutex> lock(_ghRefsMutex);
+        return _capturedGitHubRefs;
+    }
+
+    std::wstring Tab::GetLiveRepoSlug() const
+    {
+        std::lock_guard<std::mutex> lock(_ghRefsMutex);
+        return _liveRepoSlug;
+    }
+
+    bool Tab::AddCapturedGitHubRef(bool isPr, int number, std::wstring_view repoSlug, bool isExplicitRepo)
+    {
+        if (number <= 0 || number > 999999)
+        {
+            return false;
+        }
+        std::lock_guard<std::mutex> lock(_ghRefsMutex);
+        if (_ackedGitHubNumbers.find(number) != _ackedGitHubNumbers.end())
+        {
+            return false;
+        }
+        const std::wstring fallbackSlug = _liveRepoSlug.empty() ? std::wstring{ L"WillEastbury/SmoofOS" } : _liveRepoSlug;
+        const std::wstring slug = repoSlug.empty() ? fallbackSlug : std::wstring{ repoSlug };
+        for (auto& existing : _capturedGitHubRefs)
+        {
+            if (existing.number == number)
+            {
+                bool changed = false;
+                if (isPr && !existing.isPr)
+                {
+                    existing.isPr = true;
+                    changed = true;
+                }
+                if (isExplicitRepo && !repoSlug.empty())
+                {
+                    if (existing.repoSlug != slug || !existing.isExplicitRepo)
+                    {
+                        existing.repoSlug = slug;
+                        existing.isExplicitRepo = true;
+                        changed = true;
+                    }
+                }
+                else if (!existing.isExplicitRepo && existing.repoSlug != slug && !repoSlug.empty())
+                {
+                    existing.repoSlug = slug;
+                    changed = true;
+                }
+                return changed;
+            }
+        }
+        _capturedGitHubRefs.insert(_capturedGitHubRefs.begin(), TabGitHubRef{ isPr, number, slug, isExplicitRepo && !repoSlug.empty() });
+        if (_capturedGitHubRefs.size() > 20)
+        {
+            _capturedGitHubRefs.resize(20);
+        }
+        return true;
+    }
+
+    bool Tab::RemoveCapturedGitHubRef(bool isPr, int number)
+    {
+        std::lock_guard<std::mutex> lock(_ghRefsMutex);
+        const auto oldSize = _capturedGitHubRefs.size();
+        _capturedGitHubRefs.erase(
+            std::remove_if(_capturedGitHubRefs.begin(), _capturedGitHubRefs.end(),
+                           [isPr, number](const TabGitHubRef& r) { return r.isPr == isPr && r.number == number; }),
+            _capturedGitHubRefs.end());
+        return _capturedGitHubRefs.size() != oldSize;
+    }
+
+    bool Tab::AcknowledgeGitHubRef(int number)
+    {
+        std::lock_guard<std::mutex> lock(_ghRefsMutex);
+        _ackedGitHubNumbers.insert(number);
+        const auto oldSize = _capturedGitHubRefs.size();
+        _capturedGitHubRefs.erase(
+            std::remove_if(_capturedGitHubRefs.begin(), _capturedGitHubRefs.end(),
+                           [number](const TabGitHubRef& r) { return r.number == number; }),
+            _capturedGitHubRefs.end());
+        return _capturedGitHubRefs.size() != oldSize;
+    }
+
+    bool Tab::AcknowledgeAllGitHubRefs(const std::vector<int>& numbers)
+    {
+        std::lock_guard<std::mutex> lock(_ghRefsMutex);
+        bool changed = false;
+        for (const int n : numbers)
+        {
+            _ackedGitHubNumbers.insert(n);
+            const auto oldSize = _capturedGitHubRefs.size();
+            _capturedGitHubRefs.erase(
+                std::remove_if(_capturedGitHubRefs.begin(), _capturedGitHubRefs.end(),
+                               [n](const TabGitHubRef& r) { return r.number == n; }),
+                _capturedGitHubRefs.end());
+            if (_capturedGitHubRefs.size() != oldSize)
+            {
+                changed = true;
+            }
+        }
+        return changed;
+    }
+
+    void Tab::ResetAcknowledgedGitHubRefs()
+    {
+        std::lock_guard<std::mutex> lock(_ghRefsMutex);
+        _ackedGitHubNumbers.clear();
+    }
+
+    void Tab::ScanTextForGitHubRefs(std::wstring_view text, std::wstring_view defaultRepoSlug)
+    {
+        const auto refs = AgentSessionEnumerator::ExtractGitHubRefsFromText(text, defaultRepoSlug);
+        bool changed = false;
+        for (const auto& r : refs)
+        {
+            if (AddCapturedGitHubRef(r.isPr, r.number, r.repoSlug, r.isExplicitRepo))
+            {
+                changed = true;
+            }
+        }
+        if (changed)
+        {
+            TabGitHubRefsChanged.raise();
+        }
+    }
+
+    void Tab::SetBoundAgentSession(std::wstring_view agentShort, std::wstring_view sessionId, bool yolo)
+    {
+        ASSERT_UI_THREAD();
+
+        _boundAgentShort = trimWs(agentShort);
+        _boundSessionId = trimWs(sessionId);
+        _boundSessionYolo = yolo;
+    }
+
+    bool Tab::UpdateLiveTelemetry(std::wstring_view model,
+                                  std::wstring_view gitBranch,
+                                  bool isWorktree,
+                                  std::wstring_view worktreeName,
+                                  std::wstring_view liveFolder,
+                                  std::wstring_view repoSlug)
+    {
+        ASSERT_UI_THREAD();
+
+        const winrt::hstring newModel{ trimWs(model) };
+        const winrt::hstring newBranch{ trimWs(gitBranch) };
+        const winrt::hstring newWtName{ trimWs(worktreeName) };
+        const winrt::hstring newFolder{ stripExtendedPrefix(trimWs(liveFolder)) };
+
+        bool changed = false;
+        bool refsRetagged = false;
+        if (!repoSlug.empty())
+        {
+            const std::wstring newSlug{ trimWs(repoSlug) };
+            std::lock_guard<std::mutex> lock(_ghRefsMutex);
+            if (_liveRepoSlug != newSlug)
+            {
+                _liveRepoSlug = newSlug;
+                for (auto& r : _capturedGitHubRefs)
+                {
+                    if (!r.isExplicitRepo && r.repoSlug != newSlug)
+                    {
+                        r.repoSlug = newSlug;
+                        refsRetagged = true;
+                    }
+                }
+                changed = true;
+            }
+        }
+        if (!newModel.empty() && _liveModel != newModel)
+        {
+            _liveModel = newModel;
+            changed = true;
+        }
+        if (_liveGitBranch != newBranch)
+        {
+            _liveGitBranch = newBranch;
+            changed = true;
+        }
+        if (_liveIsWorktree != isWorktree || _liveWorktreeName != newWtName)
+        {
+            _liveIsWorktree = isWorktree;
+            _liveWorktreeName = newWtName;
+            changed = true;
+        }
+        if (!newFolder.empty() && _liveWorkingFolder != newFolder)
+        {
+            _liveWorkingFolder = newFolder;
+            changed = true;
+        }
+        if (changed)
+        {
+            _UpdateToolTip();
+        }
+        if (refsRetagged)
+        {
+            TabGitHubRefsChanged.raise();
+        }
+        return changed;
+    }
+
+    bool Tab::SetLiveTurnState(AgentTurnState state)
+    {
+        ASSERT_UI_THREAD();
+        if (_liveTurnState == state)
+        {
+            return false;
+        }
+        _liveTurnState = state;
+        _UpdateToolTip();
+        return true;
+    }
+
+    bool Tab::UpdateLiveGitChanges(int trackedCount, int untrackedCount, std::vector<TabGitFileChange> files)
+    {
+        ASSERT_UI_THREAD();
+        if (_liveTrackedChanges == trackedCount &&
+            _liveUntrackedChanges == untrackedCount &&
+            _liveChangedFiles == files)
+        {
+            return false;
+        }
+        _liveTrackedChanges = trackedCount;
+        _liveUntrackedChanges = untrackedCount;
+        _liveChangedFiles = std::move(files);
+        _UpdateToolTip();
+        return true;
+    }
+
+    void Tab::ResetTabMetadata()
+    {
+        ASSERT_UI_THREAD();
+
+        _workingIssue = L"";
+        _workingFolderOverride = L"";
+        _agentCommandOverride = L"";
+        _groupName = L"";
+        _UpdateToolTip();
+        TabMetadataChanged.raise();
+    }
+
+    winrt::hstring Tab::GetWorkingIssue() const
+    {
+        return _workingIssue;
+    }
+
+    winrt::hstring Tab::GetWorkingFolderOverride() const
+    {
+        return _workingFolderOverride;
+    }
+
+    winrt::hstring Tab::GetAgentCommandOverride() const
+    {
+        return _agentCommandOverride;
+    }
+
+    winrt::hstring Tab::GetGroupName() const
+    {
+        return _groupName;
+    }
+
+    void Tab::SetGroupName(winrt::hstring groupName)
+    {
+        ASSERT_UI_THREAD();
+
+        _groupName = winrt::hstring{ trimWs(groupName) };
+        _UpdateToolTip();
+        TabMetadataChanged.raise();
+    }
+
+    void Tab::_EnsureBatMetadataParsed() const
+    {
+        std::wstring cmdline;
+        if (const auto control = GetActiveTerminalControl())
+        {
+            if (const auto settings = control.Settings())
+            {
+                cmdline = settings.Commandline();
+            }
+            if (cmdline.empty())
+            {
+                if (const auto conpty = control.Connection().try_as<ConptyConnection>())
+                {
+                    cmdline = conpty.Commandline();
+                }
+            }
+        }
+
+        if (_batParsed && _batParsedSource == cmdline)
+        {
+            return;
+        }
+
+        _batParsed = true;
+        _batParsedSource = cmdline;
+        _batDetectedCommand.clear();
+        _batDetectedFolder.clear();
+
+        if (cmdline.empty())
+        {
+            return;
+        }
+
+        // Extract executable/script path token (quoted or unquoted).
+        std::wstring scriptPath;
+        auto trimmedCmd = trimWs(cmdline);
+        if (!trimmedCmd.empty() && trimmedCmd.front() == L'"')
+        {
+            const auto endQuote = trimmedCmd.find(L'"', 1);
+            if (endQuote != std::wstring_view::npos)
+            {
+                scriptPath = std::wstring(trimmedCmd.substr(1, endQuote - 1));
+            }
+        }
+        else
+        {
+            const auto spacePos = trimmedCmd.find(L' ');
+            scriptPath = std::wstring(spacePos == std::wstring_view::npos ? trimmedCmd : trimmedCmd.substr(0, spacePos));
+        }
+
+        const auto lowerScript = toLowerW(scriptPath);
+        if (lowerScript.size() < 4)
+        {
+            return;
+        }
+        const auto ext = lowerScript.substr(lowerScript.size() - 4);
+        if (ext != L".bat" && ext != L".cmd")
+        {
+            return;
+        }
+
+        std::error_code ec;
+        if (!std::filesystem::exists(scriptPath, ec))
+        {
+            return;
+        }
+
+        const auto rawBytes = readSmallFileRaw(scriptPath);
+        if (rawBytes.empty())
+        {
+            return;
+        }
+
+        // Convert UTF-8 (or ASCII) bytes to wide string.
+        const int wlen = MultiByteToWideChar(CP_UTF8, 0, rawBytes.data(), gsl::narrow_cast<int>(rawBytes.size()), nullptr, 0);
+        if (wlen <= 0)
+        {
+            return;
+        }
+        std::wstring content(gsl::narrow_cast<size_t>(wlen), L'\0');
+        MultiByteToWideChar(CP_UTF8, 0, rawBytes.data(), gsl::narrow_cast<int>(rawBytes.size()), content.data(), wlen);
+
+        const std::wstring scriptDrive = (scriptPath.size() >= 2 && scriptPath[1] == L':') ? scriptPath.substr(0, 2) : L"C:";
+
+        size_t pos = 0;
+        while (pos < content.size())
+        {
+            auto eol = content.find(L'\n', pos);
+            if (eol == std::wstring::npos)
+            {
+                eol = content.size();
+            }
+            auto line = trimWs(std::wstring_view{ content.data() + pos, eol - pos });
+            pos = eol + 1;
+
+            if (line.empty())
+            {
+                continue;
+            }
+            if (line.front() == L'@')
+            {
+                line = trimWs(line.substr(1));
+            }
+            const auto lineLower = toLowerW(line);
+            if (lineLower.rfind(L"rem ", 0) == 0 || lineLower.rfind(L"::", 0) == 0)
+            {
+                continue;
+            }
+
+            if (_batDetectedFolder.empty() && lineLower.rfind(L"cd ", 0) == 0)
+            {
+                auto rest = trimWs(line.substr(3));
+                const auto restLower = toLowerW(rest);
+                if (restLower.rfind(L"/d ", 0) == 0)
+                {
+                    rest = trimWs(rest.substr(3));
+                }
+                auto dir = stripQuotes(rest);
+                if (!dir.empty())
+                {
+                    if (dir.front() == L'\\' && (dir.size() < 2 || dir[1] != L'\\'))
+                    {
+                        dir = scriptDrive + dir;
+                    }
+                    _batDetectedFolder = stripExtendedPrefix(dir);
+                }
+            }
+
+            if (_batDetectedCommand.empty())
+            {
+                auto agent = matchAgentName(line);
+                if (!agent.empty())
+                {
+                    _batDetectedCommand = std::move(agent);
+                }
+            }
+        }
+    }
+
+    winrt::hstring Tab::GetEffectiveAgentCommand() const
+    {
+        if (!_agentCommandOverride.empty())
+        {
+            return _agentCommandOverride;
+        }
+
+        const auto activeContent = GetActiveContent();
+        if (!activeContent)
+        {
+            return {};
+        }
+
+        const auto termContent = activeContent.try_as<TerminalApp::TerminalPaneContent>();
+        if (!termContent)
+        {
+            if (const auto newArgs = activeContent.GetNewTerminalArgs(BuildStartupKind::Persist))
+            {
+                const std::wstring typeStr{ newArgs.Type() };
+                if (typeStr == L"settings")
+                {
+                    return L"Settings";
+                }
+                if (typeStr.rfind(L"WEB:", 0) == 0)
+                {
+                    return L"Web";
+                }
+                if (typeStr.rfind(L"REPARENT:", 0) == 0)
+                {
+                    return L"Win32";
+                }
+            }
+            return {};
+        }
+
+        _EnsureBatMetadataParsed();
+        if (!_batDetectedCommand.empty())
+        {
+            return winrt::hstring{ _batDetectedCommand };
+        }
+
+        std::wstring cmdline;
+        if (const auto control = termContent.GetTermControl())
+        {
+            if (const auto settings = control.Settings())
+            {
+                cmdline = settings.Commandline();
+            }
+            if (cmdline.empty())
+            {
+                if (const auto conpty = control.Connection().try_as<ConptyConnection>())
+                {
+                    cmdline = conpty.Commandline();
+                }
+            }
+        }
+
+        const auto profile = GetFocusedProfile();
+        const std::wstring profileName = profile ? std::wstring{ profile.Name() } : std::wstring{};
+
+        if (auto agent = matchAgentName(cmdline); !agent.empty())
+        {
+            return winrt::hstring{ agent };
+        }
+        if (auto agent = matchAgentName(profileName); !agent.empty())
+        {
+            return winrt::hstring{ agent };
+        }
+
+        const auto cmdLower = toLowerW(cmdline);
+        if (cmdLower.find(L"wt-launch") != std::wstring::npos)
+        {
+            return L"launcher";
+        }
+        if (cmdLower.find(L"pwsh") != std::wstring::npos)
+        {
+            return L"pwsh";
+        }
+        if (cmdLower.find(L"powershell") != std::wstring::npos)
+        {
+            return L"powershell";
+        }
+        if (cmdLower.find(L"wsl") != std::wstring::npos)
+        {
+            return L"wsl";
+        }
+        if (cmdLower.find(L"ssh") != std::wstring::npos)
+        {
+            return L"ssh";
+        }
+        if (cmdLower.find(L"cmd.exe") != std::wstring::npos || cmdLower == L"cmd")
+        {
+            return L"cmd";
+        }
+
+        if (!cmdline.empty())
+        {
+            auto token = trimWs(cmdline);
+            std::wstring exe;
+            if (!token.empty() && token.front() == L'"')
+            {
+                const auto endQ = token.find(L'"', 1);
+                exe = std::wstring(endQ == std::wstring_view::npos ? token.substr(1) : token.substr(1, endQ - 1));
+            }
+            else
+            {
+                const auto sp = token.find(L' ');
+                exe = std::wstring(sp == std::wstring_view::npos ? token : token.substr(0, sp));
+            }
+            const auto slash = exe.find_last_of(L"\\/");
+            if (slash != std::wstring::npos && slash + 1 < exe.size())
+            {
+                exe = exe.substr(slash + 1);
+            }
+            const auto dot = exe.find_last_of(L'.');
+            if (dot != std::wstring::npos && dot > 0)
+            {
+                const auto extLower = toLowerW(exe.substr(dot));
+                if (extLower == L".exe" || extLower == L".bat" || extLower == L".cmd")
+                {
+                    exe = exe.substr(0, dot);
+                }
+            }
+            if (!exe.empty())
+            {
+                return winrt::hstring{ exe };
+            }
+        }
+
+        return winrt::hstring{ profileName };
+    }
+
+    winrt::hstring Tab::GetEffectiveWorkingFolder() const
+    {
+        if (!_workingFolderOverride.empty())
+        {
+            return _workingFolderOverride;
+        }
+
+        std::wstring liveDir;
+        std::wstring startDir;
+        if (const auto control = GetActiveTerminalControl())
+        {
+            liveDir = stripExtendedPrefix(trimWs(control.WorkingDirectory()));
+            if (const auto settings = control.Settings())
+            {
+                startDir = stripExtendedPrefix(trimWs(settings.StartingDirectory()));
+            }
+        }
+
+        if (!_liveWorkingFolder.empty() && liveDir.empty())
+        {
+            liveDir = std::wstring{ _liveWorkingFolder };
+        }
+
+        _EnsureBatMetadataParsed();
+
+        std::wstring candidate = !liveDir.empty() ? liveDir : startDir;
+        if (!_batDetectedFolder.empty())
+        {
+            if (candidate.empty())
+            {
+                return winrt::hstring{ _batDetectedFolder };
+            }
+            wchar_t userProfileBuf[MAX_PATH] = {};
+            const DWORD upLen = GetEnvironmentVariableW(L"USERPROFILE", userProfileBuf, ARRAYSIZE(userProfileBuf));
+            if (upLen > 0 && upLen < ARRAYSIZE(userProfileBuf))
+            {
+                auto candNorm = toLowerW(candidate);
+                while (candNorm.size() > 3 && (candNorm.back() == L'\\' || candNorm.back() == L'/'))
+                {
+                    candNorm.pop_back();
+                }
+                auto upNorm = toLowerW(std::wstring_view{ userProfileBuf, upLen });
+                while (upNorm.size() > 3 && (upNorm.back() == L'\\' || upNorm.back() == L'/'))
+                {
+                    upNorm.pop_back();
+                }
+                if (candNorm == upNorm)
+                {
+                    return winrt::hstring{ _batDetectedFolder };
+                }
+            }
+        }
+
+        return winrt::hstring{ candidate };
     }
 
     // Method Description:
@@ -1095,6 +1935,7 @@ namespace winrt::TerminalApp::implementation
                     // current color anyways.
                     tab->_RecalculateAndApplyTabColor();
                     tab->_tabStatus.TabColorIndicator(tab->GetTabColor().value_or(Windows::UI::Colors::Transparent()));
+                    tab->TabColorChanged.raise();
                 }
             });
 
@@ -1164,6 +2005,89 @@ namespace winrt::TerminalApp::implementation
         if (const auto& terminal{ content.try_as<TerminalApp::TerminalPaneContent>() })
         {
             events.RestartTerminalRequested = terminal.RestartTerminalRequested(winrt::auto_revoke, { get_weak(), &Tab::_bubbleRestartTerminalRequested });
+            if (const auto ctrl = terminal.GetTermControl())
+            {
+                if (const auto st = ctrl.Settings())
+                {
+                    ScanTextForGitHubRefs(st.Commandline());
+                }
+                if (const auto conn = ctrl.Connection())
+                {
+                    events.TerminalOutput = conn.TerminalOutput(
+                        winrt::auto_revoke,
+                        [dispatcher, weakThis](const winrt::array_view<const char16_t> output) {
+                            if (output.empty())
+                            {
+                                return;
+                            }
+                            auto tab = weakThis.get();
+                            if (!tab)
+                            {
+                                return;
+                            }
+                            tab->_lastPtyOutputTick.store(GetTickCount64(), std::memory_order_relaxed);
+                            std::wstring combined;
+                            std::wstring tailCopy;
+                            {
+                                std::lock_guard<std::mutex> lock(tab->_ghRefsMutex);
+                                combined.reserve(tab->_ptyScanTail.size() + output.size());
+                                combined.append(tab->_ptyScanTail);
+                                combined.append(reinterpret_cast<const wchar_t*>(output.data()), output.size());
+                                constexpr size_t kTailLen = 256;
+                                if (combined.size() > kTailLen)
+                                {
+                                    tab->_ptyScanTail = combined.substr(combined.size() - kTailLen);
+                                }
+                                else
+                                {
+                                    tab->_ptyScanTail = combined;
+                                }
+                                tailCopy = tab->_ptyScanTail;
+                            }
+                            tab->_ptyLooksWaiting.store(AgentSessionEnumerator::LooksLikeWaitingPrompt(tailCopy), std::memory_order_relaxed);
+                            // Defer GitHub PR/issue ref capture until startup session recovery settles
+                            // so restored scrollback replay never pollutes the tree with stale refs.
+                            if (!Tab::IsGitHubRefCaptureEnabled())
+                            {
+                                return;
+                            }
+                            // Quick fast-path skip before running full ANSI strip + parser
+                            const bool maybeRef = (combined.find(L'#') != std::wstring::npos) ||
+                                                  (combined.find(L"github.com/") != std::wstring::npos) ||
+                                                  (combined.find(L"GITHUB.COM/") != std::wstring::npos) ||
+                                                  (combined.find(L"pull/") != std::wstring::npos) ||
+                                                  (combined.find(L"issues/") != std::wstring::npos) ||
+                                                  (combined.find(L"issue-") != std::wstring::npos);
+                            if (!maybeRef)
+                            {
+                                return;
+                            }
+                            const std::wstring tabRepo = tab->GetLiveRepoSlug();
+                            const auto refs = AgentSessionEnumerator::ExtractGitHubRefsFromText(combined, tabRepo.empty() ? L"WillEastbury/SmoofOS" : tabRepo);
+                            if (refs.empty())
+                            {
+                                return;
+                            }
+                            bool added = false;
+                            for (const auto& r : refs)
+                            {
+                                if (tab->AddCapturedGitHubRef(r.isPr, r.number, r.repoSlug, r.isExplicitRepo))
+                                {
+                                    added = true;
+                                }
+                            }
+                            if (added)
+                            {
+                                dispatcher.TryEnqueue([weakThis]() {
+                                    if (auto t = weakThis.get())
+                                    {
+                                        t->TabGitHubRefsChanged.raise();
+                                    }
+                                });
+                            }
+                        });
+                }
+            }
         }
 
         if (_tabStatus.IsInputBroadcastActive())
@@ -1330,6 +2254,7 @@ namespace winrt::TerminalApp::implementation
 
         // Raise our own ActivePaneChanged event.
         ActivePaneChanged.raise(*this, nullptr);
+        TabMetadataChanged.raise();
 
         // If the new active pane is a terminal, tell other interested panes
         // what the new active pane is.
@@ -1385,6 +2310,8 @@ namespace winrt::TerminalApp::implementation
                     {
                         tab->_UpdateActivePane(sender);
                         tab->_RecalculateAndApplyTabColor();
+                        tab->TabColorChanged.raise();
+                        tab->TabMetadataChanged.raise();
                     }
                 }
                 tab->_focusState = WUX::FocusState::Programmatic;
@@ -1880,6 +2807,7 @@ namespace winrt::TerminalApp::implementation
         _runtimeTabColor.emplace(color);
         _RecalculateAndApplyTabColor();
         _tabStatus.TabColorIndicator(color);
+        TabColorChanged.raise();
     }
 
     // Method Description:
@@ -1897,6 +2825,7 @@ namespace winrt::TerminalApp::implementation
         _runtimeTabColor.reset();
         _RecalculateAndApplyTabColor();
         _tabStatus.TabColorIndicator(GetTabColor().value_or(Windows::UI::Colors::Transparent()));
+        TabColorChanged.raise();
     }
 
     winrt::Windows::UI::Xaml::Media::Brush Tab::_BackgroundBrush()
@@ -2132,16 +3061,42 @@ namespace winrt::TerminalApp::implementation
     // - The value to populate in the title run of the tool tip
     winrt::hstring Tab::_CreateToolTipTitle()
     {
+        std::wstring result;
         if (const auto profile{ GetFocusedProfile() })
         {
             const auto profileName{ profile.Name() };
             if (profileName != Title())
             {
-                return til::hstring_format(FMT_COMPILE(L"{}: {}"), profileName, Title());
+                result = til::hstring_format(FMT_COMPILE(L"{}: {}"), profileName, Title());
             }
         }
+        if (result.empty())
+        {
+            result = Title();
+        }
 
-        return Title();
+        const auto agent = GetEffectiveAgentCommand();
+        const auto issue = GetWorkingIssue();
+        const auto folder = GetEffectiveWorkingFolder();
+
+        if (!agent.empty())
+        {
+            result += L"\nAgent: " + std::wstring{ agent };
+        }
+        if (!issue.empty())
+        {
+            result += L"\nIssue: " + std::wstring{ issue };
+        }
+        if (!folder.empty())
+        {
+            result += L"\nFolder: " + std::wstring{ folder };
+        }
+        if (!_groupName.empty())
+        {
+            result += L"\nSwarm / Group: " + std::wstring{ _groupName };
+        }
+
+        return winrt::hstring{ result };
     }
 
     // Method Description:
@@ -2256,6 +3211,7 @@ namespace winrt::TerminalApp::implementation
         // then look to _themeColor to see if there's a value there.
         // Otherwise, clear our color, falling back to the TabView defaults.
         const auto currentColor = GetTabColor();
+        _tabStatus.TabColorIndicator(currentColor.value_or(Windows::UI::Colors::Transparent()));
         if (currentColor.has_value())
         {
             _ApplyTabColorOnUIThread(currentColor.value());

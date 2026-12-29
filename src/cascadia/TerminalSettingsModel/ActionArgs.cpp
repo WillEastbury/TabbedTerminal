@@ -26,6 +26,7 @@
 #include "SetColorSchemeArgs.g.cpp"
 #include "SetTabColorArgs.g.cpp"
 #include "RenameTabArgs.g.cpp"
+#include "SetTabMetadataArgs.g.cpp"
 #include "ExecuteCommandlineArgs.g.cpp"
 #include "CloseOtherTabsArgs.g.cpp"
 #include "CloseTabsAfterArgs.g.cpp"
@@ -575,6 +576,11 @@ namespace winrt::Microsoft::Terminal::Settings::Model::implementation
             return winrt::hstring{ RS_switchable_fmt(L"RenameTabCommandKey", Title()) };
         }
         return RS_switchable_(L"ResetTabNameCommandKey");
+    }
+
+    winrt::hstring SetTabMetadataArgs::GenerateName(const winrt::WARC::ResourceContext& context) const
+    {
+        return RS_switchable_(L"SetTabMetadataCommandKey");
     }
 
     winrt::hstring ExecuteCommandlineArgs::GenerateName(const winrt::WARC::ResourceContext& context) const

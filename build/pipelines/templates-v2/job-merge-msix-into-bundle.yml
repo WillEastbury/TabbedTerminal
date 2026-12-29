@@ -145,7 +145,7 @@ jobs:
         BuildDropPath: '$(System.ArtifactsDirectory)/bundle'
         OutputPath: 'output.json'
         ValidateSignature: true
-        Verbosity: 'Verbose'
+        Verbosity: 'Normal'
 
   - pwsh: |-
       tar -c -v --format=zip -f "$(JobOutputDirectory)/GroupPolicyTemplates_$(XES_APPXMANIFESTVERSION).zip" -C "$(Build.SourcesDirectory)/policies" *

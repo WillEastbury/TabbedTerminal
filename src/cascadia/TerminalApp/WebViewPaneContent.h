@@ -6,6 +6,7 @@
 #include "BasicPaneEvents.h"
 #include <WebView2.h>
 #include <wil/com.h>
+#include <vector>
 
 namespace winrt::TerminalApp::implementation
 {
@@ -17,6 +18,10 @@ namespace winrt::TerminalApp::implementation
     {
     public:
         WebViewPaneContent(const winrt::hstring& url, const winrt::hstring& title);
+        ~WebViewPaneContent();
+
+        static void SetOverlaySuppressed(bool suppressed);
+        static void NotifyHostChanged(HWND hostHwnd);
 
         void UpdateSettings(const winrt::Microsoft::Terminal::Settings::Model::CascadiaSettings& settings);
 
@@ -43,18 +48,25 @@ namespace winrt::TerminalApp::implementation
         winrt::Windows::UI::Xaml::Controls::TextBox _urlBox{ nullptr };
         winrt::hstring _title;
         winrt::hstring _url;
+        winrt::hstring _homeUrl;
 
         wil::com_ptr<ICoreWebView2Controller> _controller;
         wil::com_ptr<ICoreWebView2> _webview;
         HWND _hostHwnd{ nullptr };
+        HWND _containerHwnd{ nullptr };
         RECT _lastBounds{ 0, 0, 0, 0 };
         bool _closed{ false };
         bool _initStarted{ false };
         bool _ready{ false };
+        bool _isLoaded{ false };
+
+        static std::vector<WebViewPaneContent*> s_instances;
+        static bool s_overlaySuppressed;
 
         void _BuildUI();
         void _InitWebView2();
         void _UpdateBounds();
+        void _SyncVisibility();
         void _SetUrlText(const winrt::hstring& text);
     };
 }
