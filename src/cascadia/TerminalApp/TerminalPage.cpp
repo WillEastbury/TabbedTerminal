@@ -357,7 +357,7 @@ namespace winrt::TerminalApp::implementation
             auto weakThis = get_weak();
             auto menu = WUX::Controls::MenuFlyout();
 
-            auto addChatMenuItem = [&menu](const wchar_t* text, const wchar_t* glyph, std::function<void()> onClick) {
+            auto addChatMenuItem = [](WUX::Controls::MenuFlyout& target, const wchar_t* text, const wchar_t* glyph, std::function<void()> onClick) {
                 auto mi = WUX::Controls::MenuFlyoutItem();
                 mi.Text(text);
                 WUX::Controls::FontIcon ic;
@@ -365,26 +365,67 @@ namespace winrt::TerminalApp::implementation
                 ic.Glyph(glyph);
                 mi.Icon(ic);
                 mi.Click([onClick = std::move(onClick)](auto&&, auto&&) { onClick(); });
-                menu.Items().Append(mi);
+                target.Items().Append(mi);
+            };
+            auto addSubMenuItem = [](WUX::Controls::MenuFlyoutSubItem& sub, const wchar_t* text, std::function<void()> onClick) {
+                auto mi = WUX::Controls::MenuFlyoutItem();
+                mi.Text(text);
+                mi.Click([onClick = std::move(onClick)](auto&&, auto&&) { onClick(); });
+                sub.Items().Append(mi);
             };
 
-            addChatMenuItem(L"New ChatGPT Prompt...", L"\xE8BD", [weakThis]() {
+            addChatMenuItem(menu, L"New AI Prompt...", L"\xE8BD", [weakThis]() {
                 if (auto p = weakThis.get()) p->_ShowChatGptPromptOverlay();
             });
-            addChatMenuItem(L"Open chatgpt.com (Tab)", L"\xE774", [weakThis]() {
-                if (auto p = weakThis.get()) p->_OpenChatGptTab();
-            });
-            addChatMenuItem(L"Open chatgpt.com (External Browser)", L"\xE8A7", [weakThis]() {
-                if (auto p = weakThis.get()) p->_OpenExternalBrowser(L"https://chatgpt.com/");
-            });
-            addChatMenuItem(L"Configure Prompt Templates...", L"\xE70F", [weakThis]() {
+
+            auto launchTabSub = WUX::Controls::MenuFlyoutSubItem();
+            launchTabSub.Text(L"Launch Site (Tab)");
+            WUX::Controls::FontIcon tabSubIcon;
+            tabSubIcon.FontFamily(WUX::Media::FontFamily{ L"Segoe Fluent Icons, Segoe MDL2 Assets" });
+            tabSubIcon.Glyph(L"\xE774");
+            launchTabSub.Icon(tabSubIcon);
+
+            auto launchExtSub = WUX::Controls::MenuFlyoutSubItem();
+            launchExtSub.Text(L"Launch Site (Browser)");
+            WUX::Controls::FontIcon extSubIcon;
+            extSubIcon.FontFamily(WUX::Media::FontFamily{ L"Segoe Fluent Icons, Segoe MDL2 Assets" });
+            extSubIcon.Glyph(L"\xE8A7");
+            launchExtSub.Icon(extSubIcon);
+
+            struct SiteEntry { const wchar_t* name; const wchar_t* url; };
+            static constexpr SiteEntry kSites[] = {
+                { L"ChatGPT", L"https://chatgpt.com/" },
+                { L"Claude", L"https://claude.ai/new" },
+                { L"Gemini", L"https://gemini.google.com/app" },
+                { L"Grok", L"https://grok.com/" },
+                { L"Perplexity", L"https://www.perplexity.ai/" },
+                { L"Copilot", L"https://copilot.microsoft.com/" },
+            };
+            for (size_t i = 0; i < std::size(kSites); ++i)
+            {
+                addSubMenuItem(launchTabSub, kSites[i].name, [weakThis, i]() {
+                    if (auto p = weakThis.get())
+                    {
+                        p->_selectedAiChatProvider = i;
+                        p->_OpenAiChatTab(i);
+                    }
+                });
+                const std::wstring siteUrl = kSites[i].url;
+                addSubMenuItem(launchExtSub, kSites[i].name, [weakThis, siteUrl]() {
+                    if (auto p = weakThis.get()) p->_OpenExternalBrowser(siteUrl);
+                });
+            }
+            menu.Items().Append(launchTabSub);
+            menu.Items().Append(launchExtSub);
+
+            addChatMenuItem(menu, L"Configure Prompt Templates...", L"\xE70F", [weakThis]() {
                 if (auto p = weakThis.get()) p->_ShowChatGptTemplatesOverlay();
             });
             menu.Items().Append(WUX::Controls::MenuFlyoutSeparator());
-            addChatMenuItem(L"Chat about all open issues", L"\xE946", [weakThis]() {
+            addChatMenuItem(menu, L"Chat about all open issues", L"\xE946", [weakThis]() {
                 if (auto p = weakThis.get()) p->_ChatAboutAllOpenIssues();
             });
-            addChatMenuItem(L"Chat about unmerged PRs", L"\xE8F1", [weakThis]() {
+            addChatMenuItem(menu, L"Chat about unmerged PRs", L"\xE8F1", [weakThis]() {
                 if (auto p = weakThis.get()) p->_ChatAboutUnmergedPrs();
             });
 
@@ -7592,6 +7633,23 @@ namespace winrt::TerminalApp::implementation
 
         contextMenu.Items().Append(WUX::Controls::MenuFlyoutSeparator());
 
+        auto terminateCleanupItem = WUX::Controls::MenuFlyoutItem();
+        terminateCleanupItem.Text(L"Terminate & Cleanup Worktree...");
+        WUX::Controls::FontIcon terminateCleanupIcon;
+        terminateCleanupIcon.FontFamily(WUX::Media::FontFamily{ L"Segoe Fluent Icons, Segoe MDL2 Assets" });
+        terminateCleanupIcon.Glyph(L"\xE74D");
+        terminateCleanupItem.Icon(terminateCleanupIcon);
+        terminateCleanupItem.Click([weakThis, weakTab](auto&&, auto&&) {
+            if (auto page = weakThis.get())
+            {
+                if (auto t = weakTab.get())
+                {
+                    page->_ShowTerminateAndCleanupOverlay(t);
+                }
+            }
+        });
+        contextMenu.Items().Append(terminateCleanupItem);
+
         auto closeItem = WUX::Controls::MenuFlyoutItem();
         closeItem.Text(L"Close Tab");
         WUX::Controls::FontIcon closeIcon;
@@ -8880,12 +8938,94 @@ namespace winrt::TerminalApp::implementation
             }
         }
 
+        struct GroupStatusCounts
+        {
+            int running{ 0 };
+            int blocked{ 0 };
+            int readyToPr{ 0 };
+            int prReady{ 0 };
+            int notFinished{ 0 };
+            int needsAttention{ 0 };
+            int total() const noexcept
+            {
+                return running + blocked + readyToPr + prReady + notFinished + needsAttention;
+            }
+            std::wstring formatKey() const
+            {
+                return L"H:" + std::to_wstring(running) + L":" + std::to_wstring(blocked) + L":" +
+                       std::to_wstring(readyToPr) + L":" + std::to_wstring(prReady) + L":" +
+                       std::to_wstring(notFinished) + L":" + std::to_wstring(needsAttention);
+            }
+        };
+
+        auto computeGroupStatus = [this](const std::vector<TabRowItem>& rows) -> GroupStatusCounts {
+            GroupStatusCounts c{};
+            for (const auto& row : rows)
+            {
+                if (!row.tab)
+                {
+                    continue;
+                }
+                bool isAgent = row.tab->IsManagedAgent();
+                if (!isAgent)
+                {
+                    const std::wstring cmdLow = toLowerSidebar(row.tab->GetEffectiveAgentCommand());
+                    if (!cmdLow.empty() && cmdLow != L"web")
+                    {
+                        isAgent = (cmdLow.find(L"agy") != std::wstring::npos ||
+                                   cmdLow.find(L"antigravity") != std::wstring::npos ||
+                                   cmdLow.find(L"grok") != std::wstring::npos ||
+                                   cmdLow.find(L"claude") != std::wstring::npos ||
+                                   cmdLow.find(L"codex") != std::wstring::npos ||
+                                   cmdLow.find(L"copilot") != std::wstring::npos ||
+                                   cmdLow.find(L"opencode") != std::wstring::npos);
+                    }
+                }
+                if (!isAgent)
+                {
+                    continue;
+                }
+                const uintptr_t k = reinterpret_cast<uintptr_t>(row.tab.get());
+                WatchdogPhase ph = WatchdogPhase::Idle;
+                if (auto it = _watchdogStates.find(k); it != _watchdogStates.end())
+                {
+                    ph = it->second.phase;
+                }
+                switch (ph)
+                {
+                case WatchdogPhase::Blocked: ++c.blocked; break;
+                case WatchdogPhase::RequestedPr: ++c.readyToPr; break;
+                case WatchdogPhase::PrReviewFired: ++c.prReady; break;
+                case WatchdogPhase::NudgedContinue: ++c.notFinished; break;
+                case WatchdogPhase::NeedsAttention: ++c.needsAttention; break;
+                case WatchdogPhase::Idle:
+                case WatchdogPhase::Checking:
+                default:
+                    ++c.running;
+                    break;
+                }
+            }
+            return c;
+        };
+
         // Build ref-key signature per tab (open unacked refs + expand state) so changes trigger a rebuild
         std::vector<std::wstring> currentRefKeys;
         currentRefKeys.reserve(desired.size());
         for (const auto& slot : desired)
         {
-            if (slot.isHeader || !slot.tabPtr)
+            if (slot.isHeader)
+            {
+                if (auto git = grouped.find(slot.headerKey); git != grouped.end())
+                {
+                    currentRefKeys.push_back(computeGroupStatus(git->second).formatKey());
+                }
+                else
+                {
+                    currentRefKeys.emplace_back();
+                }
+                continue;
+            }
+            if (!slot.tabPtr)
             {
                 currentRefKeys.emplace_back();
                 continue;
@@ -9477,6 +9617,12 @@ namespace winrt::TerminalApp::implementation
                 hdr.CornerRadius(WUX::CornerRadiusHelper::FromUniformRadius(4));
                 hdr.Background(WUX::Media::SolidColorBrush{ Windows::UI::ColorHelper::FromArgb(22, 255, 255, 255) });
 
+                WUX::Controls::RowDefinition rTop, rStatus;
+                rTop.Height(WUX::GridLengthHelper::Auto());
+                rStatus.Height(WUX::GridLengthHelper::Auto());
+                hdr.RowDefinitions().Append(rTop);
+                hdr.RowDefinitions().Append(rStatus);
+
                 WUX::Controls::ColumnDefinition cChev, cBar, cIcon, cTitle, cCount;
                 cChev.Width(WUX::GridLengthHelper::Auto());
                 cBar.Width(WUX::GridLengthHelper::Auto());
@@ -9544,6 +9690,49 @@ namespace winrt::TerminalApp::implementation
                 countBadge.Child(countText);
                 WUX::Controls::Grid::SetColumn(countBadge, 4);
                 hdr.Children().Append(countBadge);
+
+                const auto stCounts = computeGroupStatus(groupRows);
+                if (stCounts.total() > 0)
+                {
+                    auto statusRow = WUX::Controls::StackPanel();
+                    statusRow.Orientation(WUX::Controls::Orientation::Horizontal);
+                    statusRow.Spacing(4);
+                    statusRow.Margin(WUX::ThicknessHelper::FromLengths(18, 3, 2, 0));
+
+                    std::wstring tip;
+                    auto addPill = [&statusRow, &tip](int count, const wchar_t* shortLbl, const wchar_t* fullLbl, Windows::UI::Color col) {
+                        if (count <= 0) return;
+                        auto pill = WUX::Controls::Border();
+                        pill.CornerRadius(WUX::CornerRadiusHelper::FromUniformRadius(3));
+                        pill.Padding(WUX::ThicknessHelper::FromLengths(5, 0, 5, 1));
+                        pill.Background(WUX::Media::SolidColorBrush{ Windows::UI::ColorHelper::FromArgb(52, col.R, col.G, col.B) });
+                        auto txt = WUX::Controls::TextBlock();
+                        txt.Text(winrt::hstring{ std::wstring{ shortLbl } + L" " + std::to_wstring(count) });
+                        txt.FontSize(9);
+                        txt.FontWeight(Windows::UI::Text::FontWeights::SemiBold());
+                        txt.Foreground(WUX::Media::SolidColorBrush{ col });
+                        pill.Child(txt);
+                        statusRow.Children().Append(pill);
+                        if (!tip.empty()) tip += L"  ·  ";
+                        tip += std::wstring{ fullLbl } + L": " + std::to_wstring(count);
+                    };
+
+                    addPill(stCounts.running, L"Run", L"Running", Windows::UI::ColorHelper::FromArgb(255, 59, 130, 246));
+                    addPill(stCounts.blocked, L"Blk", L"Blocked", Windows::UI::ColorHelper::FromArgb(255, 234, 179, 8));
+                    addPill(stCounts.readyToPr, L"R2PR", L"Ready to PR", Windows::UI::ColorHelper::FromArgb(255, 16, 185, 129));
+                    addPill(stCounts.prReady, L"PR", L"PR Ready", Windows::UI::ColorHelper::FromArgb(255, 168, 85, 247));
+                    addPill(stCounts.notFinished, L"NF", L"Not Finished", Windows::UI::ColorHelper::FromArgb(255, 249, 115, 22));
+                    addPill(stCounts.needsAttention, L"Attn", L"Needs Attention", Windows::UI::ColorHelper::FromArgb(255, 239, 68, 68));
+
+                    if (!tip.empty())
+                    {
+                        WUX::Controls::ToolTipService::SetToolTip(statusRow, winrt::box_value(winrt::hstring{ tip }));
+                    }
+                    WUX::Controls::Grid::SetRow(statusRow, 1);
+                    WUX::Controls::Grid::SetColumn(statusRow, 0);
+                    WUX::Controls::Grid::SetColumnSpan(statusRow, 5);
+                    hdr.Children().Append(statusRow);
+                }
 
                 // Context menu on group header to order swarm/groups & expand/collapse
                 auto hdrMenu = WUX::Controls::MenuFlyout();
@@ -10820,18 +11009,18 @@ namespace winrt::TerminalApp::implementation
 
             if (tabPos == TabPosition::Left)
             {
-                // Sidebar in column 0 (left)
-                WUX::Controls::Grid::SetColumn(sidebar, 0);
-                WUX::Controls::Grid::SetColumn(grip, 0);
+                // Sidebar in column 2 (left of content, right of activity rail + flyout)
+                WUX::Controls::Grid::SetColumn(sidebar, 2);
+                WUX::Controls::Grid::SetColumn(grip, 2);
                 grip.HorizontalAlignment(WUX::HorizontalAlignment::Right);
                 this->LeftSidebarColumn().Width(WUX::GridLengthHelper::Auto());
                 this->RightSidebarColumn().Width(WUX::GridLengthHelper::FromPixels(0));
             }
             else // Right
             {
-                // Sidebar in column 2 (right)
-                WUX::Controls::Grid::SetColumn(sidebar, 2);
-                WUX::Controls::Grid::SetColumn(grip, 2);
+                // Sidebar in column 4 (right)
+                WUX::Controls::Grid::SetColumn(sidebar, 4);
+                WUX::Controls::Grid::SetColumn(grip, 4);
                 grip.HorizontalAlignment(WUX::HorizontalAlignment::Left);
                 this->LeftSidebarColumn().Width(WUX::GridLengthHelper::FromPixels(0));
                 this->RightSidebarColumn().Width(WUX::GridLengthHelper::Auto());
@@ -11617,12 +11806,69 @@ namespace winrt::TerminalApp::implementation
         ShellExecuteW(nullptr, L"open", url.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
     }
 
+    namespace
+    {
+        struct AiChatProvider
+        {
+            const wchar_t* name;
+            const wchar_t* label;
+            const wchar_t* baseUrl;
+            const wchar_t* queryPrefix;
+            bool copyToClipboard;
+            Windows::UI::Color tabColor;
+        };
+
+        const AiChatProvider kAiChatProviders[] = {
+            { L"ChatGPT", L"ChatGPT (chatgpt.com/?q=)", L"https://chatgpt.com/", L"https://chatgpt.com/?q=", false, { 255, 16, 163, 127 } },
+            { L"Claude", L"Claude (claude.ai/new?q=)", L"https://claude.ai/new", L"https://claude.ai/new?q=", false, { 255, 217, 119, 87 } },
+            { L"Gemini", L"Gemini (copies prompt -> Ctrl+V)", L"https://gemini.google.com/app", nullptr, true, { 255, 66, 133, 244 } },
+            { L"Grok", L"Grok (grok.com/?q=)", L"https://grok.com/", L"https://grok.com/?q=", false, { 255, 148, 163, 184 } },
+            { L"Perplexity", L"Perplexity (perplexity.ai/?q=)", L"https://www.perplexity.ai/", L"https://www.perplexity.ai/search?q=", false, { 255, 32, 184, 205 } },
+            { L"Copilot", L"Copilot (copilot.microsoft.com/?q=)", L"https://copilot.microsoft.com/", L"https://copilot.microsoft.com/?q=", false, { 255, 99, 102, 241 } },
+        };
+
+        void copyTextToClipboard(const std::wstring& text)
+        {
+            if (text.empty()) return;
+            if (!OpenClipboard(nullptr)) return;
+            EmptyClipboard();
+            const size_t bytes = (text.size() + 1) * sizeof(wchar_t);
+            HGLOBAL hMem = GlobalAlloc(GMEM_MOVEABLE, bytes);
+            if (hMem)
+            {
+                if (void* ptr = GlobalLock(hMem))
+                {
+                    std::memcpy(ptr, text.c_str(), bytes);
+                    GlobalUnlock(hMem);
+                    SetClipboardData(CF_UNICODETEXT, hMem);
+                }
+                else
+                {
+                    GlobalFree(hMem);
+                }
+            }
+            CloseClipboard();
+        }
+    }
+
+    std::wstring TerminalPage::_BuildAiChatUrl(size_t providerIdx, std::wstring_view prompt) const
+    {
+        if (providerIdx >= std::size(kAiChatProviders))
+        {
+            providerIdx = 0;
+        }
+        const auto& prov = kAiChatProviders[providerIdx];
+        const std::wstring trimmed = trimWhitespaceSv(prompt);
+        if (trimmed.empty() || !prov.queryPrefix)
+        {
+            return prov.baseUrl;
+        }
+        return std::wstring{ prov.queryPrefix } + urlEncodeUtf8(trimmed);
+    }
+
     std::wstring TerminalPage::_BuildChatGptUrl(std::wstring_view prompt) const
     {
-        const std::wstring trimmed = trimWhitespaceSv(prompt);
-        return trimmed.empty()
-                   ? std::wstring{ L"https://chatgpt.com/" }
-                   : (L"https://chatgpt.com/?q=" + urlEncodeUtf8(trimmed));
+        return _BuildAiChatUrl(_selectedAiChatProvider, prompt);
     }
 
     namespace
@@ -11827,15 +12073,33 @@ namespace winrt::TerminalApp::implementation
         });
     }
 
-    void TerminalPage::_OpenChatGptTab(std::wstring_view prompt, std::wstring_view titleOverride)
+    void TerminalPage::_OpenAiChatTab(size_t providerIdx,
+                                      std::wstring_view prompt,
+                                      std::wstring_view titleOverride,
+                                      std::wstring_view issueOverride,
+                                      std::wstring_view groupOverride)
     {
+        if (providerIdx >= std::size(kAiChatProviders))
+        {
+            providerIdx = 0;
+        }
+        const auto& prov = kAiChatProviders[providerIdx];
         const std::wstring trimmed = trimWhitespaceSv(prompt);
-        const std::wstring url = _BuildChatGptUrl(trimmed);
+        if (!trimmed.empty() && prov.copyToClipboard)
+        {
+            copyTextToClipboard(trimmed);
+        }
+        const std::wstring url = _BuildAiChatUrl(providerIdx, trimmed);
 
         std::wstring tabTitle;
         if (!titleOverride.empty())
         {
             tabTitle = std::wstring{ titleOverride };
+            const std::wstring defaultPrefix = L"ChatGPT: ";
+            if (providerIdx != 0 && tabTitle.rfind(defaultPrefix, 0) == 0)
+            {
+                tabTitle = std::wstring{ prov.name } + L": " + tabTitle.substr(defaultPrefix.size());
+            }
         }
         else if (!trimmed.empty())
         {
@@ -11849,11 +12113,11 @@ namespace winrt::TerminalApp::implementation
             {
                 firstLine = firstLine.substr(0, 28) + L"...";
             }
-            tabTitle = L"ChatGPT: " + firstLine;
+            tabTitle = std::wstring{ prov.name } + L": " + firstLine;
         }
         else
         {
-            tabTitle = L"ChatGPT";
+            tabTitle = prov.name;
         }
 
         auto tab = _CreateWebViewTab(winrt::hstring{ url }, winrt::hstring{ tabTitle });
@@ -11862,10 +12126,15 @@ namespace winrt::TerminalApp::implementation
             if (auto tabImpl = _GetTabImpl(tab))
             {
                 tabImpl->SetTabText(winrt::hstring{ tabTitle });
-                tabImpl->SetTabMetadata(L"", L"", L"Web", L"");
-                tabImpl->SetRuntimeTabColor(Windows::UI::ColorHelper::FromArgb(255, 16, 163, 127));
+                tabImpl->SetTabMetadata(winrt::hstring{ issueOverride }, L"", L"Web", winrt::hstring{ groupOverride });
+                tabImpl->SetRuntimeTabColor(prov.tabColor);
             }
         }
+    }
+
+    void TerminalPage::_OpenChatGptTab(std::wstring_view prompt, std::wstring_view titleOverride)
+    {
+        _OpenAiChatTab(_selectedAiChatProvider, prompt, titleOverride);
     }
 
     void TerminalPage::_ShowChatGptPromptOverlay(std::wstring_view initialPrompt, std::wstring_view titleHint)
@@ -11888,6 +12157,21 @@ namespace winrt::TerminalApp::implementation
             auto topBar = WUX::Controls::StackPanel();
             topBar.Orientation(WUX::Controls::Orientation::Horizontal);
             topBar.Spacing(6);
+
+            auto providerCombo = WUX::Controls::ComboBox();
+            providerCombo.MinWidth(215);
+            providerCombo.FontSize(11);
+            for (const auto& prov : kAiChatProviders)
+            {
+                providerCombo.Items().Append(winrt::box_value(prov.label));
+            }
+            if (page->_selectedAiChatProvider >= std::size(kAiChatProviders))
+            {
+                page->_selectedAiChatProvider = 0;
+            }
+            providerCombo.SelectedIndex(gsl::narrow_cast<int32_t>(page->_selectedAiChatProvider));
+            topBar.Children().Append(providerCombo);
+
             auto tmplBtn = WUX::Controls::Button();
             tmplBtn.Content(winrt::box_value(L"Templates..."));
             tmplBtn.Padding(WUX::ThicknessHelper::FromLengths(8, 3, 8, 3));
@@ -11906,10 +12190,12 @@ namespace winrt::TerminalApp::implementation
             blankExtBtn.Content(winrt::box_value(L"Open Blank (Browser)"));
             blankExtBtn.Padding(WUX::ThicknessHelper::FromLengths(8, 3, 8, 3));
             blankExtBtn.FontSize(11);
-            blankExtBtn.Click([weakThis](auto&&, auto&&) {
+            blankExtBtn.Click([weakThis, providerCombo](auto&&, auto&&) {
                 if (auto p = weakThis.get())
                 {
-                    p->_OpenExternalBrowser(L"https://chatgpt.com/");
+                    const int32_t idx = providerCombo.SelectedIndex();
+                    const size_t safeIdx = (idx >= 0 && static_cast<size_t>(idx) < std::size(kAiChatProviders)) ? static_cast<size_t>(idx) : 0;
+                    p->_OpenExternalBrowser(kAiChatProviders[safeIdx].baseUrl);
                     p->_CloseModalOverlay();
                 }
             });
@@ -11917,7 +12203,6 @@ namespace winrt::TerminalApp::implementation
             panel.Children().Append(topBar);
 
             auto label = WUX::Controls::TextBlock();
-            label.Text(L"Prompt (uses https://chatgpt.com/?q=...):");
             label.TextWrapping(WUX::TextWrapping::Wrap);
             panel.Children().Append(label);
 
@@ -11926,21 +12211,54 @@ namespace winrt::TerminalApp::implementation
             promptBox.TextWrapping(WUX::TextWrapping::Wrap);
             promptBox.MinHeight(120);
             promptBox.MaxHeight(280);
-            promptBox.PlaceholderText(L"Ask ChatGPT anything... (Ctrl+Enter to open in tab)");
+            promptBox.PlaceholderText(L"Ask anything... (Ctrl+Enter to open in tab)");
             promptBox.Text(winrt::hstring{ promptCopy });
             panel.Children().Append(promptBox);
 
-            auto sendPrompt = [weakThis, promptBox, titleHintCopy]() {
+            auto syncProviderHint = [weakThis, providerCombo, label]() {
+                const int32_t idx = providerCombo.SelectedIndex();
+                const size_t safeIdx = (idx >= 0 && static_cast<size_t>(idx) < std::size(kAiChatProviders)) ? static_cast<size_t>(idx) : 0;
                 if (auto p = weakThis.get())
                 {
-                    p->_OpenChatGptTab(promptBox.Text(), titleHintCopy);
+                    p->_selectedAiChatProvider = safeIdx;
+                }
+                const auto& prov = kAiChatProviders[safeIdx];
+                if (prov.queryPrefix)
+                {
+                    label.Text(winrt::hstring{ std::wstring{ L"Prompt (uses " } + prov.queryPrefix + L"...):" });
+                }
+                else
+                {
+                    label.Text(winrt::hstring{ std::wstring{ L"Prompt (no ?q= URL param on " } + prov.name + L" — auto-copies to clipboard, press Ctrl+V):" });
+                }
+            };
+            syncProviderHint();
+            providerCombo.SelectionChanged([syncProviderHint](auto&&, auto&&) {
+                syncProviderHint();
+            });
+
+            auto sendPrompt = [weakThis, providerCombo, promptBox, titleHintCopy]() {
+                if (auto p = weakThis.get())
+                {
+                    const int32_t idx = providerCombo.SelectedIndex();
+                    const size_t safeIdx = (idx >= 0 && static_cast<size_t>(idx) < std::size(kAiChatProviders)) ? static_cast<size_t>(idx) : 0;
+                    p->_selectedAiChatProvider = safeIdx;
+                    p->_OpenAiChatTab(safeIdx, promptBox.Text(), titleHintCopy);
                 }
             };
 
-            auto sendBrowser = [weakThis, promptBox]() {
+            auto sendBrowser = [weakThis, providerCombo, promptBox]() {
                 if (auto p = weakThis.get())
                 {
-                    p->_OpenExternalBrowser(p->_BuildChatGptUrl(promptBox.Text()));
+                    const int32_t idx = providerCombo.SelectedIndex();
+                    const size_t safeIdx = (idx >= 0 && static_cast<size_t>(idx) < std::size(kAiChatProviders)) ? static_cast<size_t>(idx) : 0;
+                    p->_selectedAiChatProvider = safeIdx;
+                    const std::wstring trimmed = trimWhitespaceSv(promptBox.Text());
+                    if (!trimmed.empty() && kAiChatProviders[safeIdx].copyToClipboard)
+                    {
+                        copyTextToClipboard(trimmed);
+                    }
+                    p->_OpenExternalBrowser(p->_BuildAiChatUrl(safeIdx, promptBox.Text()));
                 }
             };
 
@@ -11956,7 +12274,7 @@ namespace winrt::TerminalApp::implementation
                 }
             });
 
-            page->_ShowModalOverlay(L"Ask ChatGPT",
+            page->_ShowModalOverlay(L"Ask AI",
                                     panel,
                                     L"Open in Tab",
                                     sendPrompt,
@@ -12548,19 +12866,182 @@ namespace winrt::TerminalApp::implementation
         }
     }
 
+    namespace
+    {
+        enum class WatchdogOutcome
+        {
+            Unknown,
+            Blocked,
+            ReadyToPr,
+            PrReady,
+            NotFinished
+        };
+
+        WatchdogOutcome parseWatchdogReply(const std::wstring& rawPty,
+                                           std::wstring& outPrNumber,
+                                           std::wstring& outPrUrl)
+        {
+            outPrNumber.clear();
+            outPrUrl.clear();
+
+            const std::wstring clean = AgentSessionEnumerator::StripAnsiEscapes(rawPty);
+            const std::wstring cleanLow = toLowerSidebar(clean);
+
+            // Slice strictly after our last prompt marker so we never match our own prompt text.
+            size_t startPos = 0;
+            if (const auto markerPos = cleanLow.rfind(L"[wd-check]"); markerPos != std::wstring::npos)
+            {
+                const auto promptEnd = cleanLow.find(L"outcome: not_finished", markerPos);
+                if (promptEnd != std::wstring::npos)
+                {
+                    startPos = promptEnd + 21;
+                }
+                else
+                {
+                    const auto nl = cleanLow.find_first_of(L"\r\n", markerPos);
+                    startPos = (nl != std::wstring::npos) ? (nl + 1) : (markerPos + 10);
+                }
+            }
+            if (startPos >= clean.size())
+            {
+                return WatchdogOutcome::Unknown;
+            }
+
+            const std::wstring reply = AgentSessionEnumerator::detail::TrimW(clean.substr(startPos));
+            const std::wstring replyLow = toLowerSidebar(reply);
+            if (replyLow.empty())
+            {
+                return WatchdogOutcome::Unknown;
+            }
+
+            // Extract PR URL / number if present in the reply
+            if (const auto urlPos = replyLow.find(L"https://github.com/"); urlPos != std::wstring::npos)
+            {
+                const auto pullPos = replyLow.find(L"/pull/", urlPos);
+                if (pullPos != std::wstring::npos)
+                {
+                    size_t endPos = pullPos + 6;
+                    std::wstring digits;
+                    while (endPos < reply.size() && reply[endPos] >= L'0' && reply[endPos] <= L'9')
+                    {
+                        digits.push_back(reply[endPos]);
+                        ++endPos;
+                    }
+                    if (!digits.empty())
+                    {
+                        outPrUrl = reply.substr(urlPos, endPos - urlPos);
+                        outPrNumber = L"#" + digits;
+                    }
+                }
+            }
+            if (outPrNumber.empty())
+            {
+                const auto hashPos = reply.find(L'#');
+                if (hashPos != std::wstring::npos && hashPos + 1 < reply.size() &&
+                    reply[hashPos + 1] >= L'0' && reply[hashPos + 1] <= L'9')
+                {
+                    size_t endPos = hashPos + 1;
+                    std::wstring digits;
+                    while (endPos < reply.size() && reply[endPos] >= L'0' && reply[endPos] <= L'9')
+                    {
+                        digits.push_back(reply[endPos]);
+                        ++endPos;
+                    }
+                    if (!digits.empty())
+                    {
+                        outPrNumber = L"#" + digits;
+                    }
+                }
+            }
+
+            // Take the LAST matching structured outcome token in the reply slice
+            struct Token { const wchar_t* text; WatchdogOutcome outcome; };
+            static constexpr Token kTokens[] = {
+                { L"outcome: pr_ready", WatchdogOutcome::PrReady },
+                { L"pr_ready", WatchdogOutcome::PrReady },
+                { L"pr is ready", WatchdogOutcome::PrReady },
+                { L"outcome: ready_to_pr", WatchdogOutcome::ReadyToPr },
+                { L"ready_to_pr", WatchdogOutcome::ReadyToPr },
+                { L"ready to pr", WatchdogOutcome::ReadyToPr },
+                { L"outcome: blocked", WatchdogOutcome::Blocked },
+                { L"outcome: not_finished", WatchdogOutcome::NotFinished },
+                { L"not_finished", WatchdogOutcome::NotFinished },
+                { L"not finished", WatchdogOutcome::NotFinished },
+            };
+
+            size_t bestPos = std::wstring::npos;
+            WatchdogOutcome bestOutcome = WatchdogOutcome::Unknown;
+            for (const auto& tok : kTokens)
+            {
+                const auto p = replyLow.rfind(tok.text);
+                if (p != std::wstring::npos && (bestPos == std::wstring::npos || p > bestPos))
+                {
+                    bestPos = p;
+                    bestOutcome = tok.outcome;
+                }
+            }
+            if (bestOutcome != WatchdogOutcome::Unknown)
+            {
+                return bestOutcome;
+            }
+
+            // Fallback keyword matching
+            if (!outPrUrl.empty() || (replyLow.find(L"github.com/") != std::wstring::npos && replyLow.find(L"/pull/") != std::wstring::npos))
+            {
+                return WatchdogOutcome::PrReady;
+            }
+            if (replyLow.find(L"ready for pr") != std::wstring::npos || replyLow.find(L"ready to open a pr") != std::wstring::npos)
+            {
+                return WatchdogOutcome::ReadyToPr;
+            }
+            if (replyLow.find(L"blocked") != std::wstring::npos ||
+                replyLow.find(L"waiting for your") != std::wstring::npos ||
+                replyLow.find(L"need your decision") != std::wstring::npos)
+            {
+                return WatchdogOutcome::Blocked;
+            }
+            return WatchdogOutcome::NotFinished;
+        }
+
+        bool isWatchdogAgentTab(const winrt::com_ptr<Tab>& t)
+        {
+            if (!t) return false;
+            if (t->IsManagedAgent()) return true;
+            const std::wstring cmdLow = toLowerSidebar(t->GetEffectiveAgentCommand());
+            if (cmdLow.empty() || cmdLow == L"web") return false;
+            return (cmdLow.find(L"agy") != std::wstring::npos ||
+                    cmdLow.find(L"antigravity") != std::wstring::npos ||
+                    cmdLow.find(L"grok") != std::wstring::npos ||
+                    cmdLow.find(L"claude") != std::wstring::npos ||
+                    cmdLow.find(L"codex") != std::wstring::npos ||
+                    cmdLow.find(L"copilot") != std::wstring::npos ||
+                    cmdLow.find(L"opencode") != std::wstring::npos);
+        }
+
+        std::wstring formatWatchdogTimestamp()
+        {
+            SYSTEMTIME st{};
+            GetLocalTime(&st);
+            wchar_t buf[16];
+            swprintf_s(buf, L"%02u:%02u:%02u", st.wHour, st.wMinute, st.wSecond);
+            return buf;
+        }
+    }
+
     void TerminalPage::_UpdateSidebarModeUI()
     {
-        const bool isTabs = (_sidebarPanelMode == SidebarPanelMode::Tabs);
         const bool isGh = (_sidebarPanelMode == SidebarPanelMode::GitHub);
         const bool isPios = (_sidebarPanelMode == SidebarPanelMode::Pios);
+        const bool isWd = (_sidebarPanelMode == SidebarPanelMode::Watchdog);
+        const bool flyoutOpen = (isGh || isPios || isWd);
 
-        if (auto tabsToolbar = this->SidebarTabsToolbar())
+        if (auto flyout = this->ToolFlyoutDrawer())
         {
-            tabsToolbar.Visibility(isTabs ? WUX::Visibility::Visible : WUX::Visibility::Collapsed);
+            flyout.Visibility(flyoutOpen ? WUX::Visibility::Visible : WUX::Visibility::Collapsed);
         }
-        if (auto tabsList = this->VerticalTabListView())
+        if (auto title = this->ToolFlyoutTitleText())
         {
-            tabsList.Visibility(isTabs ? WUX::Visibility::Visible : WUX::Visibility::Collapsed);
+            title.Text(isGh ? L"GitHub PRs & Issues" : (isPios ? L"PIOS Cluster" : (isWd ? L"Agent Watchdog" : L"")));
         }
         if (auto ghPanel = this->GitHubSidebarPanel())
         {
@@ -12570,17 +13051,28 @@ namespace winrt::TerminalApp::implementation
         {
             piosPanel.Visibility(isPios ? WUX::Visibility::Visible : WUX::Visibility::Collapsed);
         }
+        if (auto wdPanel = this->WatchdogSidebarPanel())
+        {
+            wdPanel.Visibility(isWd ? WUX::Visibility::Visible : WUX::Visibility::Collapsed);
+        }
+
+        bool anyAttention = false;
+        for (const auto& kv : _watchdogStates)
+        {
+            if (kv.second.phase == WatchdogPhase::NeedsAttention)
+            {
+                anyAttention = true;
+                break;
+            }
+        }
 
         const auto activeBg = WUX::Media::SolidColorBrush{ Windows::UI::ColorHelper::FromArgb(255, 0, 120, 212) };
+        const auto attentionBg = WUX::Media::SolidColorBrush{ Windows::UI::ColorHelper::FromArgb(255, 217, 119, 6) };
+        const auto armedBg = WUX::Media::SolidColorBrush{ Windows::UI::ColorHelper::FromArgb(80, 34, 197, 94) };
         const auto activeFg = WUX::Media::SolidColorBrush{ Windows::UI::Colors::White() };
-        const auto inactiveBg = WUX::Media::SolidColorBrush{ Windows::UI::ColorHelper::FromArgb(30, 255, 255, 255) };
+        const auto inactiveBg = WUX::Media::SolidColorBrush{ Windows::UI::ColorHelper::FromArgb(0, 255, 255, 255) };
         const auto inactiveFg = WUX::Media::SolidColorBrush{ Windows::UI::ColorHelper::FromArgb(220, 230, 230, 230) };
 
-        if (auto tabsBtn = this->SidebarTabsModeButton())
-        {
-            tabsBtn.Background(isTabs ? activeBg : inactiveBg);
-            tabsBtn.Foreground(isTabs ? activeFg : inactiveFg);
-        }
         if (auto ghBtn = this->SidebarGitHubModeButton())
         {
             ghBtn.Background(isGh ? activeBg : inactiveBg);
@@ -12590,6 +13082,11 @@ namespace winrt::TerminalApp::implementation
         {
             piosBtn.Background(isPios ? activeBg : inactiveBg);
             piosBtn.Foreground(isPios ? activeFg : inactiveFg);
+        }
+        if (auto wdBtn = this->SidebarWatchdogModeButton())
+        {
+            wdBtn.Background(anyAttention ? attentionBg : (isWd ? activeBg : (_watchdogEnabled ? armedBg : inactiveBg)));
+            wdBtn.Foreground((anyAttention || isWd) ? activeFg : inactiveFg);
         }
         _UpdatePiosAutoRefreshTimer();
     }
@@ -12629,22 +13126,482 @@ namespace winrt::TerminalApp::implementation
 
     void TerminalPage::_OnSidebarGitHubModeClick(const IInspectable& /*sender*/, const WUX::RoutedEventArgs& /*eventArgs*/)
     {
-        _sidebarPanelMode = SidebarPanelMode::GitHub;
+        _sidebarPanelMode = (_sidebarPanelMode == SidebarPanelMode::GitHub)
+                                ? SidebarPanelMode::Tabs
+                                : SidebarPanelMode::GitHub;
         _UpdateSidebarModeUI();
-        _InitGitHubSidebar();
-        if (!_ghHasLoadedOnce)
+        if (_sidebarPanelMode == SidebarPanelMode::GitHub)
         {
-            _RefreshGitHubTree();
+            _InitGitHubSidebar();
+            if (!_ghHasLoadedOnce)
+            {
+                _RefreshGitHubTree();
+            }
         }
     }
 
     void TerminalPage::_OnSidebarPiosModeClick(const IInspectable& /*sender*/, const WUX::RoutedEventArgs& /*eventArgs*/)
     {
-        _sidebarPanelMode = SidebarPanelMode::Pios;
+        _sidebarPanelMode = (_sidebarPanelMode == SidebarPanelMode::Pios)
+                                ? SidebarPanelMode::Tabs
+                                : SidebarPanelMode::Pios;
         _UpdateSidebarModeUI();
-        if (!_piosHasLoadedOnce)
+        if (_sidebarPanelMode == SidebarPanelMode::Pios && !_piosHasLoadedOnce)
         {
             _RefreshPiosNodes();
+        }
+    }
+
+    void TerminalPage::_OnSidebarWatchdogModeClick(const IInspectable& /*sender*/, const WUX::RoutedEventArgs& /*eventArgs*/)
+    {
+        _sidebarPanelMode = (_sidebarPanelMode == SidebarPanelMode::Watchdog)
+                                ? SidebarPanelMode::Tabs
+                                : SidebarPanelMode::Watchdog;
+        _UpdateSidebarModeUI();
+        if (_sidebarPanelMode == SidebarPanelMode::Watchdog)
+        {
+            _RebuildWatchdogUI();
+        }
+    }
+
+    void TerminalPage::_OnWatchdogSettingsChanged(const IInspectable& /*sender*/, const WUX::RoutedEventArgs& /*eventArgs*/)
+    {
+        if (auto chk = this->WatchdogEnabledCheck())
+        {
+            _watchdogEnabled = chk.IsChecked() && chk.IsChecked().Value();
+        }
+        if (auto ic = this->WatchdogIntervalCombo())
+        {
+            switch (ic.SelectedIndex())
+            {
+            case 0: _watchdogIntervalSec = 30; break;
+            case 1: _watchdogIntervalSec = 60; break;
+            case 2: _watchdogIntervalSec = 120; break;
+            case 3: _watchdogIntervalSec = 300; break;
+            default: _watchdogIntervalSec = 60; break;
+            }
+        }
+        if (auto nc = this->WatchdogMaxNudgesCombo())
+        {
+            _watchdogMaxNudges = (nc.SelectedIndex() == 0) ? 3 : 4;
+        }
+        _EnsureWatchdogTimer();
+        _UpdateSidebarModeUI();
+        _RebuildWatchdogUI();
+        _RebuildVerticalTabSidebar();
+    }
+
+    void TerminalPage::_OnWatchdogScanNowClick(const IInspectable& /*sender*/, const WUX::RoutedEventArgs& /*eventArgs*/)
+    {
+        _RunWatchdogTick(true);
+    }
+
+    void TerminalPage::_EnsureWatchdogTimer()
+    {
+        bool anyChecking = false;
+        for (const auto& kv : _watchdogStates)
+        {
+            if (kv.second.phase == WatchdogPhase::Checking)
+            {
+                anyChecking = true;
+                break;
+            }
+        }
+
+        if (_watchdogEnabled || anyChecking)
+        {
+            if (!_watchdogTimer)
+            {
+                _watchdogTimer = WUX::DispatcherTimer();
+                _watchdogTimer.Interval(std::chrono::seconds(5));
+                auto weakThis = get_weak();
+                _watchdogTimer.Tick([weakThis](auto&&, auto&&) {
+                    if (auto p = weakThis.get())
+                    {
+                        p->_RunWatchdogTick(false);
+                    }
+                });
+            }
+            if (!_watchdogTimer.IsEnabled())
+            {
+                _watchdogTimer.Start();
+            }
+        }
+        else if (_watchdogTimer && _watchdogTimer.IsEnabled())
+        {
+            _watchdogTimer.Stop();
+        }
+    }
+
+    void TerminalPage::_SendInputToTab(winrt::com_ptr<Tab> tab, const std::wstring& text)
+    {
+        if (!tab) return;
+        auto ctrl = tab->GetActiveTerminalControl();
+        if (!ctrl) return;
+        ctrl.SendInput(winrt::hstring{ text });
+
+        auto timer = WUX::DispatcherTimer();
+        timer.Interval(std::chrono::milliseconds(80));
+        timer.Tick([timer, ctrl](auto&&, auto&&) {
+            timer.Stop();
+            try
+            {
+                ctrl.SendInput(L"\r");
+            }
+            catch (...) {}
+        });
+        timer.Start();
+    }
+
+    void TerminalPage::_AppendWatchdogLog(const std::wstring& entry)
+    {
+        _watchdogLog.insert(_watchdogLog.begin(), formatWatchdogTimestamp() + L"  " + entry);
+        if (_watchdogLog.size() > 30)
+        {
+            _watchdogLog.resize(30);
+        }
+    }
+
+    void TerminalPage::_RunWatchdogTick(bool forceScanIdle)
+    {
+        const uint64_t nowTick = GetTickCount64();
+        const uint64_t intervalMs = static_cast<uint64_t>(_watchdogIntervalSec) * 1000;
+
+        std::unordered_set<uintptr_t> liveKeys;
+        std::vector<winrt::com_ptr<Tab>> agentTabs;
+        for (uint32_t i = 0; i < _tabs.Size(); ++i)
+        {
+            auto t = _GetTabImpl(_tabs.GetAt(i));
+            if (!t) continue;
+            liveKeys.insert(reinterpret_cast<uintptr_t>(t.get()));
+            if (isWatchdogAgentTab(t))
+            {
+                agentTabs.push_back(t);
+            }
+        }
+        for (auto it = _watchdogStates.begin(); it != _watchdogStates.end();)
+        {
+            if (liveKeys.find(it->first) == liveKeys.end()) it = _watchdogStates.erase(it);
+            else ++it;
+        }
+
+        for (const auto& t : agentTabs)
+        {
+            const uintptr_t key = reinterpret_cast<uintptr_t>(t.get());
+            auto& st = _watchdogStates[key];
+            const std::wstring tabName{ t->GetTabText() };
+
+            const uint64_t lastTick = t->GetLastPtyOutputTick();
+            const uint64_t quietMs = (lastTick > 0 && nowTick >= lastTick) ? (nowTick - lastTick) : UINT64_MAX;
+            const bool isWorking = (t->GetLiveTurnState() == Tab::AgentTurnState::Working) ||
+                                   t->TabStatus().IsProgressRingActive() ||
+                                   (quietMs < 6000);
+
+            if (st.phase == WatchdogPhase::Checking)
+            {
+                const bool gotReply = (t->GetPtyOutputSeq() > st.ptySeqAtSend) && !isWorking && (quietMs >= 6000);
+                const bool timedOut = (nowTick - st.lastActionTick) >= 90000;
+                if (!gotReply && !timedOut)
+                {
+                    continue;
+                }
+
+                std::wstring prNum;
+                std::wstring prUrl;
+                const auto outcome = parseWatchdogReply(t->GetRecentPtyOutput(), prNum, prUrl);
+
+                if (outcome == WatchdogOutcome::Blocked)
+                {
+                    st.phase = WatchdogPhase::Blocked;
+                    st.lastOutcome = L"Blocked";
+                    st.lastActionTick = nowTick;
+                    _AppendWatchdogLog(tabName + L": Blocked — leaving alone");
+                }
+                else if (outcome == WatchdogOutcome::ReadyToPr)
+                {
+                    st.phase = WatchdogPhase::RequestedPr;
+                    st.lastOutcome = L"Ready to PR";
+                    st.ptySeqAtSend = t->GetPtyOutputSeq();
+                    st.lastActionTick = nowTick;
+                    _SendInputToTab(t, L"Please commit your changes, push your branch, and open a pull request on main (referencing the issue and summarizing verification). When the PR is open, reply with OUTCOME: PR_READY and the PR number/URL.");
+                    _AppendWatchdogLog(tabName + L": Ready to PR — asked agent to open PR");
+                }
+                else if (outcome == WatchdogOutcome::PrReady)
+                {
+                    st.phase = WatchdogPhase::PrReviewFired;
+                    st.lastOutcome = prNum.empty() ? L"PR is ready" : (L"PR Ready " + prNum);
+                    st.lastActionTick = nowTick;
+
+                    if (prNum.empty())
+                    {
+                        for (const auto& r : t->GetCapturedGitHubRefs())
+                        {
+                            if (r.isPr && r.number > 0)
+                            {
+                                prNum = L"#" + std::to_wstring(r.number);
+                                break;
+                            }
+                        }
+                    }
+
+                    const std::wstring repo = t->GetLiveRepoSlug().empty()
+                                                  ? (_ghSelectedRepo.empty() ? L"repo" : _ghSelectedRepo)
+                                                  : t->GetLiveRepoSlug();
+                    const std::wstring branch{ t->GetLiveGitBranch() };
+                    std::wstring url = prUrl;
+                    if (url.empty() && !prNum.empty() && prNum.front() == L'#' && !t->GetLiveRepoSlug().empty())
+                    {
+                        url = L"https://github.com/" + t->GetLiveRepoSlug() + L"/pull/" + prNum.substr(1);
+                    }
+
+                    std::wstring reviewPrompt =
+                        L"Please review GitHub PR " + (prNum.empty() ? tabName : prNum) +
+                        L" in " + repo + L".\n" +
+                        (branch.empty() ? L"" : (L"Branch: " + branch + L"\n")) +
+                        (url.empty() ? L"" : (L"URL: " + url + L"\n")) +
+                        L"\nReview the design, correctness, edge cases, risks, and merge readiness.";
+                    const std::wstring reviewTitle = L"ChatGPT Review: " + (prNum.empty() ? tabName : (repo + L" " + prNum));
+                    const std::wstring reviewIssue = !t->GetWorkingIssue().empty()
+                                                         ? std::wstring{ t->GetWorkingIssue() }
+                                                         : prNum;
+                    const std::wstring reviewSwarm{ t->GetGroupName() };
+                    _OpenAiChatTab(0, reviewPrompt, reviewTitle, reviewIssue, reviewSwarm);
+                    _AppendWatchdogLog(tabName + L": PR is ready — launched ChatGPT review");
+                }
+                else
+                {
+                    ++st.notFinishedCount;
+                    if (st.notFinishedCount <= _watchdogMaxNudges)
+                    {
+                        st.phase = WatchdogPhase::NudgedContinue;
+                        st.lastOutcome = L"Not Finished (" + std::to_wstring(st.notFinishedCount) + L"/" + std::to_wstring(_watchdogMaxNudges) + L")";
+                        st.ptySeqAtSend = t->GetPtyOutputSeq();
+                        st.lastActionTick = nowTick;
+                        _SendInputToTab(t, L"Stopping mid-task ('Not Finished') is not an acceptable terminal state for a turn. Please continue now and complete the next slice against your spec/issue without stopping until you are Blocked, Ready to PR, or PR is ready.");
+                        _AppendWatchdogLog(tabName + L": Not Finished — nudged to continue (" +
+                                           std::to_wstring(st.notFinishedCount) + L"/" + std::to_wstring(_watchdogMaxNudges) + L")");
+                    }
+                    else
+                    {
+                        st.phase = WatchdogPhase::NeedsAttention;
+                        st.lastOutcome = L"Needs Attention!";
+                        st.lastActionTick = nowTick;
+                        t->SetLiveTurnState(Tab::AgentTurnState::WaitingOnUser);
+                        MessageBeep(MB_ICONEXCLAMATION);
+                        _AppendWatchdogLog(tabName + L": Stopped " + std::to_wstring(st.notFinishedCount) +
+                                           L"x without finishing — signaling attention!");
+                    }
+                }
+                continue;
+            }
+
+            if (st.phase == WatchdogPhase::RequestedPr || st.phase == WatchdogPhase::NudgedContinue)
+            {
+                const bool readyToRecheck =
+                    ((t->GetPtyOutputSeq() > st.ptySeqAtSend) && !isWorking && (quietMs >= 12000) && (nowTick - st.lastActionTick) >= intervalMs) ||
+                    (forceScanIdle && !isWorking && (quietMs >= 6000));
+                if (readyToRecheck)
+                {
+                    st.phase = WatchdogPhase::Idle;
+                }
+                else
+                {
+                    continue;
+                }
+            }
+
+            if (st.phase == WatchdogPhase::Idle)
+            {
+                const uint64_t minQuiet = forceScanIdle ? 4000 : 12000;
+                const bool due = forceScanIdle || (st.lastActionTick == 0) || ((nowTick - st.lastActionTick) >= intervalMs);
+                if ((_watchdogEnabled || forceScanIdle) && !isWorking && quietMs >= minQuiet && due)
+                {
+                    st.phase = WatchdogPhase::Checking;
+                    st.ptySeqAtSend = t->GetPtyOutputSeq();
+                    st.lastActionTick = nowTick;
+                    st.lastOutcome = L"Checking...";
+                    _SendInputToTab(t, L"Status check [WD-CHECK]: Reply with ONE line only using one of these exact codes: OUTCOME: BLOCKED | OUTCOME: READY_TO_PR | OUTCOME: PR_READY #<number> | OUTCOME: NOT_FINISHED");
+                    _AppendWatchdogLog(tabName + L": Sent status check");
+                }
+            }
+        }
+
+        _EnsureWatchdogTimer();
+        _UpdateSidebarModeUI();
+        _RebuildWatchdogUI();
+        _RebuildVerticalTabSidebar();
+    }
+
+    void TerminalPage::_RebuildWatchdogUI()
+    {
+        auto agentsList = this->WatchdogAgentsListView();
+        auto logList = this->WatchdogLogListView();
+        if (!agentsList || !logList)
+        {
+            return;
+        }
+
+        if (auto statusTxt = this->WatchdogStatusText())
+        {
+            int attentionCount = 0;
+            int checkingCount = 0;
+            for (const auto& kv : _watchdogStates)
+            {
+                if (kv.second.phase == WatchdogPhase::NeedsAttention) ++attentionCount;
+                else if (kv.second.phase == WatchdogPhase::Checking) ++checkingCount;
+            }
+            std::wstring s = _watchdogEnabled
+                                 ? (L"Auto-Scan ON (every " + std::to_wstring(_watchdogIntervalSec) + L"s, max " + std::to_wstring(_watchdogMaxNudges) + L"x)")
+                                 : L"Auto-Scan OFF";
+            if (checkingCount > 0) s += L" · " + std::to_wstring(checkingCount) + L" checking";
+            if (attentionCount > 0) s += L" · " + std::to_wstring(attentionCount) + L" need attention";
+            statusTxt.Text(winrt::hstring{ s });
+        }
+
+        agentsList.Items().Clear();
+        auto weakThis = get_weak();
+        for (uint32_t i = 0; i < _tabs.Size(); ++i)
+        {
+            auto t = _GetTabImpl(_tabs.GetAt(i));
+            if (!isWatchdogAgentTab(t)) continue;
+
+            const uintptr_t key = reinterpret_cast<uintptr_t>(t.get());
+            WatchdogTabState st{};
+            if (auto it = _watchdogStates.find(key); it != _watchdogStates.end())
+            {
+                st = it->second;
+            }
+
+            std::wstring badgeLabel = L"Idle";
+            Windows::UI::Color badgeColor = Windows::UI::ColorHelper::FromArgb(255, 148, 163, 184);
+            switch (st.phase)
+            {
+            case WatchdogPhase::Checking:
+                badgeLabel = L"Checking...";
+                badgeColor = Windows::UI::ColorHelper::FromArgb(255, 59, 130, 246);
+                break;
+            case WatchdogPhase::Blocked:
+                badgeLabel = L"Blocked";
+                badgeColor = Windows::UI::ColorHelper::FromArgb(255, 234, 179, 8);
+                break;
+            case WatchdogPhase::RequestedPr:
+                badgeLabel = L"PR Requested";
+                badgeColor = Windows::UI::ColorHelper::FromArgb(255, 16, 185, 129);
+                break;
+            case WatchdogPhase::PrReviewFired:
+                badgeLabel = st.lastOutcome.empty() ? L"PR Review Sent" : st.lastOutcome;
+                badgeColor = Windows::UI::ColorHelper::FromArgb(255, 168, 85, 247);
+                break;
+            case WatchdogPhase::NudgedContinue:
+                badgeLabel = L"Nudged " + std::to_wstring(st.notFinishedCount) + L"/" + std::to_wstring(_watchdogMaxNudges);
+                badgeColor = Windows::UI::ColorHelper::FromArgb(255, 249, 115, 22);
+                break;
+            case WatchdogPhase::NeedsAttention:
+                badgeLabel = L"Needs Attention!";
+                badgeColor = Windows::UI::ColorHelper::FromArgb(255, 239, 68, 68);
+                break;
+            default:
+                break;
+            }
+
+            auto card = WUX::Controls::Border();
+            card.Padding(WUX::ThicknessHelper::FromLengths(6, 4, 6, 4));
+            card.CornerRadius(WUX::CornerRadiusHelper::FromUniformRadius(4));
+            card.Background(WUX::Media::SolidColorBrush{ Windows::UI::ColorHelper::FromArgb(24, 255, 255, 255) });
+            card.Margin(WUX::ThicknessHelper::FromLengths(0, 1, 0, 1));
+
+            auto row = WUX::Controls::Grid();
+            WUX::Controls::ColumnDefinition cInfo, cBtns;
+            cInfo.Width(WUX::GridLengthHelper::FromValueAndType(1, WUX::GridUnitType::Star));
+            cBtns.Width(WUX::GridLengthHelper::Auto());
+            row.ColumnDefinitions().Append(cInfo);
+            row.ColumnDefinitions().Append(cBtns);
+
+            auto info = WUX::Controls::StackPanel();
+            info.Spacing(2);
+            auto titleTxt = WUX::Controls::TextBlock();
+            titleTxt.Text(t->GetTabText());
+            titleTxt.FontSize(11);
+            titleTxt.FontWeight(Windows::UI::Text::FontWeights::SemiBold());
+            titleTxt.TextTrimming(WUX::TextTrimming::CharacterEllipsis);
+            info.Children().Append(titleTxt);
+
+            auto pill = WUX::Controls::Border();
+            pill.CornerRadius(WUX::CornerRadiusHelper::FromUniformRadius(3));
+            pill.Padding(WUX::ThicknessHelper::FromLengths(5, 1, 5, 1));
+            pill.HorizontalAlignment(WUX::HorizontalAlignment::Left);
+            pill.Background(WUX::Media::SolidColorBrush{ Windows::UI::ColorHelper::FromArgb(52, badgeColor.R, badgeColor.G, badgeColor.B) });
+            auto pillTxt = WUX::Controls::TextBlock();
+            pillTxt.Text(winrt::hstring{ badgeLabel });
+            pillTxt.FontSize(9.5);
+            pillTxt.Foreground(WUX::Media::SolidColorBrush{ badgeColor });
+            pill.Child(pillTxt);
+            info.Children().Append(pill);
+            WUX::Controls::Grid::SetColumn(info, 0);
+            row.Children().Append(info);
+
+            auto btns = WUX::Controls::StackPanel();
+            btns.Orientation(WUX::Controls::Orientation::Horizontal);
+            btns.Spacing(3);
+            btns.VerticalAlignment(WUX::VerticalAlignment::Center);
+
+            auto weakTab = t->get_weak();
+            auto scanBtn = WUX::Controls::Button();
+            scanBtn.Content(winrt::box_value(L"Scan"));
+            scanBtn.FontSize(9.5);
+            scanBtn.Padding(WUX::ThicknessHelper::FromLengths(5, 2, 5, 2));
+            scanBtn.MinHeight(20);
+            scanBtn.Click([weakThis, weakTab](auto&&, auto&&) {
+                auto p = weakThis.get();
+                auto tab = weakTab.get();
+                if (!p || !tab) return;
+                const uintptr_t k = reinterpret_cast<uintptr_t>(tab.get());
+                auto& s = p->_watchdogStates[k];
+                s.phase = WatchdogPhase::Checking;
+                s.ptySeqAtSend = tab->GetPtyOutputSeq();
+                s.lastActionTick = GetTickCount64();
+                s.lastOutcome = L"Checking...";
+                p->_SendInputToTab(tab, L"Status check [WD-CHECK]: Reply with ONE line only using one of these exact codes: OUTCOME: BLOCKED | OUTCOME: READY_TO_PR | OUTCOME: PR_READY #<number> | OUTCOME: NOT_FINISHED");
+                p->_AppendWatchdogLog(std::wstring{ tab->GetTabText() } + L": Manual status check sent");
+                p->_EnsureWatchdogTimer();
+                p->_UpdateSidebarModeUI();
+                p->_RebuildWatchdogUI();
+                p->_RebuildVerticalTabSidebar();
+            });
+            btns.Children().Append(scanBtn);
+
+            auto resetBtn = WUX::Controls::Button();
+            resetBtn.Content(winrt::box_value(L"Reset"));
+            resetBtn.FontSize(9.5);
+            resetBtn.Padding(WUX::ThicknessHelper::FromLengths(5, 2, 5, 2));
+            resetBtn.MinHeight(20);
+            resetBtn.Click([weakThis, weakTab](auto&&, auto&&) {
+                auto p = weakThis.get();
+                auto tab = weakTab.get();
+                if (!p || !tab) return;
+                const uintptr_t k = reinterpret_cast<uintptr_t>(tab.get());
+                p->_watchdogStates[k] = WatchdogTabState{};
+                p->_UpdateSidebarModeUI();
+                p->_RebuildWatchdogUI();
+                p->_RebuildVerticalTabSidebar();
+            });
+            btns.Children().Append(resetBtn);
+
+            WUX::Controls::Grid::SetColumn(btns, 1);
+            row.Children().Append(btns);
+            card.Child(row);
+            agentsList.Items().Append(card);
+        }
+
+        logList.Items().Clear();
+        for (const auto& entry : _watchdogLog)
+        {
+            auto tb = WUX::Controls::TextBlock();
+            tb.Text(winrt::hstring{ entry });
+            tb.FontSize(9.5);
+            tb.Opacity(0.8);
+            tb.TextWrapping(WUX::TextWrapping::Wrap);
+            logList.Items().Append(tb);
         }
     }
 
@@ -13803,6 +14760,167 @@ namespace winrt::TerminalApp::implementation
     void TerminalPage::_OnAddQuickPromptClick(const IInspectable& /*sender*/, const WUX::RoutedEventArgs& /*eventArgs*/)
     {
         _ShowQuickPromptEditorOverlay(std::nullopt);
+    }
+
+    void TerminalPage::_OnTerminateCleanupClick(const IInspectable& /*sender*/, const WUX::RoutedEventArgs& /*eventArgs*/)
+    {
+        if (auto tab = _GetFocusedTabImpl())
+        {
+            _ShowTerminateAndCleanupOverlay(std::move(tab));
+        }
+    }
+
+    void TerminalPage::_ShowTerminateAndCleanupOverlay(winrt::com_ptr<Tab> tab)
+    {
+        if (!tab)
+        {
+            return;
+        }
+
+        const std::wstring tabTitle{ tab->GetTabText() };
+        const std::wstring folder = !tab->GetWorkingFolderOverride().empty()
+                                        ? std::wstring{ tab->GetWorkingFolderOverride() }
+                                        : (!tab->GetLiveWorkingFolder().empty()
+                                               ? std::wstring{ tab->GetLiveWorkingFolder() }
+                                               : std::wstring{ tab->GetEffectiveWorkingFolder() });
+        const auto wt = AgentSessionEnumerator::ResolveGitWorktreeTarget(folder);
+
+        auto panel = WUX::Controls::StackPanel();
+        panel.Spacing(8);
+        panel.MinWidth(460);
+
+        auto header = WUX::Controls::TextBlock();
+        header.Text(winrt::hstring{
+            L"Terminate \"" + tabTitle + L"\"?\n"
+            L"• Kills the agent/shell process and closes this tab\n"
+            L"• Deregisters it from managed-agent auto-restore (will not restart)" });
+        header.TextWrapping(WUX::TextWrapping::Wrap);
+        panel.Children().Append(header);
+
+        WUX::Controls::CheckBox deleteWtCheck{ nullptr };
+        if (wt.isWorktree)
+        {
+            deleteWtCheck = WUX::Controls::CheckBox();
+            deleteWtCheck.Content(winrt::box_value(winrt::hstring{
+                L"Delete & deregister git worktree: " + wt.worktreeRoot }));
+            deleteWtCheck.IsChecked(true);
+            panel.Children().Append(deleteWtCheck);
+
+            auto hint = WUX::Controls::TextBlock();
+            hint.FontSize(11);
+            hint.Opacity(0.75);
+            hint.TextWrapping(WUX::TextWrapping::Wrap);
+            hint.Text(winrt::hstring{
+                L"Main repo: " + wt.mainRepoRoot +
+                (wt.branch.empty() ? L"" : (L"  •  Branch: " + wt.branch)) });
+            panel.Children().Append(hint);
+        }
+        else
+        {
+            auto hint = WUX::Controls::TextBlock();
+            hint.FontSize(11);
+            hint.Opacity(0.75);
+            hint.TextWrapping(WUX::TextWrapping::Wrap);
+            hint.Text(winrt::hstring{
+                L"Not a linked git worktree (" + (folder.empty() ? L"no folder" : folder) +
+                L") — will terminate and deregister the tab without deleting any repository folder." });
+            panel.Children().Append(hint);
+        }
+
+        auto weakThis = get_weak();
+        auto weakTab = tab->get_weak();
+        auto onConfirm = [weakThis, weakTab, folder, wt, deleteWtCheck]() {
+            auto p = weakThis.get();
+            if (!p)
+            {
+                return;
+            }
+            const bool wantDeleteWt = wt.isWorktree && deleteWtCheck && deleteWtCheck.IsChecked() && deleteWtCheck.IsChecked().Value();
+
+            std::wstring boundSessionId;
+            if (auto t = weakTab.get())
+            {
+                boundSessionId = t->GetBoundSessionId();
+                t->SetManagedAgent(false);
+                t->SetBoundAgentSession({}, {}, false);
+            }
+
+            const std::wstring sessionLow = AgentSessionEnumerator::detail::ToLowerW(boundSessionId);
+            const std::wstring folderLow = AgentSessionEnumerator::detail::ToLowerW(AgentSessionEnumerator::detail::CleanPath(folder));
+            const std::wstring wtLow = AgentSessionEnumerator::detail::ToLowerW(AgentSessionEnumerator::detail::CleanPath(wt.worktreeRoot));
+            auto& restores = p->_pendingManagedRestores;
+            restores.erase(
+                std::remove_if(restores.begin(), restores.end(), [&](const ManagedAgentRecord& rec) {
+                    if (!sessionLow.empty() && !rec.sessionId.empty() &&
+                        AgentSessionEnumerator::detail::ToLowerW(rec.sessionId) == sessionLow)
+                    {
+                        return true;
+                    }
+                    const std::wstring recPathLow = AgentSessionEnumerator::detail::ToLowerW(
+                        AgentSessionEnumerator::detail::CleanPath(rec.worktreePath));
+                    if (!recPathLow.empty() && ((!folderLow.empty() && recPathLow == folderLow) ||
+                                                (!wtLow.empty() && recPathLow == wtLow)))
+                    {
+                        return true;
+                    }
+                    return false;
+                }),
+                restores.end());
+            p->_SaveManagedAgentsManifest();
+
+            if (auto t = weakTab.get())
+            {
+                t->Close();
+            }
+            p->_SaveManagedAgentsManifest();
+
+            if (wantDeleteWt)
+            {
+                auto dispatcher = p->Dispatcher();
+                std::thread([weakThis, dispatcher, wt]() {
+                    std::wstring msg;
+                    const bool ok = AgentSessionEnumerator::RemoveAndPruneGitWorktree(wt, msg);
+                    dispatcher.RunAsync(CoreDispatcherPriority::Normal, [weakThis, ok, msg]() {
+                        auto p2 = weakThis.get();
+                        if (!p2)
+                        {
+                            return;
+                        }
+                        if (!ok)
+                        {
+                            auto errPanel = WUX::Controls::StackPanel();
+                            errPanel.Spacing(8);
+                            errPanel.MinWidth(440);
+                            auto tb = WUX::Controls::TextBlock();
+                            tb.Text(winrt::hstring{ msg });
+                            tb.TextWrapping(WUX::TextWrapping::Wrap);
+                            errPanel.Children().Append(tb);
+                            p2->_ShowModalOverlay(L"Worktree Cleanup Incomplete",
+                                                  errPanel,
+                                                  L"OK",
+                                                  nullptr,
+                                                  L"",
+                                                  nullptr,
+                                                  L"",
+                                                  nullptr);
+                        }
+                        else
+                        {
+                            p2->_PollLiveTelemetry();
+                        }
+                    });
+                }).detach();
+            }
+        };
+
+        _ShowModalOverlay(L"Terminate Agent & Cleanup",
+                          panel,
+                          L"Terminate & Cleanup",
+                          onConfirm,
+                          L"",
+                          nullptr,
+                          L"Cancel",
+                          nullptr);
     }
 
     void TerminalPage::_ShowQuickPromptEditorOverlay(std::optional<size_t> editIndex)

@@ -118,6 +118,8 @@ namespace winrt::TerminalApp::implementation
         };
         uint64_t GetLastPtyOutputTick() const noexcept { return _lastPtyOutputTick.load(std::memory_order_relaxed); }
         bool GetPtyLooksWaiting() const noexcept { return _ptyLooksWaiting.load(std::memory_order_relaxed); }
+        uint64_t GetPtyOutputSeq() const noexcept { return _ptyOutputSeq.load(std::memory_order_relaxed); }
+        std::wstring GetRecentPtyOutput() const;
         AgentTurnState GetLiveTurnState() const noexcept { return _liveTurnState; }
         bool SetLiveTurnState(AgentTurnState state);
         struct TabGitHubRef
@@ -299,6 +301,8 @@ namespace winrt::TerminalApp::implementation
         std::unordered_set<int> _ackedGitHubNumbers;
         inline static std::atomic<bool> s_refCaptureEnabled{ false };
         std::wstring _ptyScanTail;
+        std::wstring _ptyWatchdogBuf;
+        std::atomic<uint64_t> _ptyOutputSeq{ 0 };
         std::atomic<uint64_t> _lastPtyOutputTick{ 0 };
         std::atomic<bool> _ptyLooksWaiting{ false };
         AgentTurnState _liveTurnState{ AgentTurnState::None };

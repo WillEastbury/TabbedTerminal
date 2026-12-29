@@ -592,9 +592,37 @@ namespace winrt::TerminalApp::implementation
         {
             Tabs = 0,
             GitHub = 1,
-            Pios = 2
+            Pios = 2,
+            Watchdog = 3
         };
         SidebarPanelMode _sidebarPanelMode{ SidebarPanelMode::Tabs };
+
+        enum class WatchdogPhase
+        {
+            Idle = 0,
+            Checking,
+            Blocked,
+            RequestedPr,
+            PrReviewFired,
+            NudgedContinue,
+            NeedsAttention
+        };
+
+        struct WatchdogTabState
+        {
+            WatchdogPhase phase{ WatchdogPhase::Idle };
+            int notFinishedCount{ 0 };
+            uint64_t ptySeqAtSend{ 0 };
+            uint64_t lastActionTick{ 0 };
+            std::wstring lastOutcome;
+        };
+
+        bool _watchdogEnabled{ false };
+        int _watchdogIntervalSec{ 60 };
+        int _watchdogMaxNudges{ 4 };
+        std::unordered_map<uintptr_t, WatchdogTabState> _watchdogStates;
+        std::vector<std::wstring> _watchdogLog;
+        winrt::Windows::UI::Xaml::DispatcherTimer _watchdogTimer{ nullptr };
         bool _piosHasLoadedOnce{ false };
         bool _piosOnlineOnly{ false };
         uint64_t _piosScanGeneration{ 0 };
@@ -655,15 +683,22 @@ namespace winrt::TerminalApp::implementation
         };
         ChatGptTemplates _chatGptTemplates;
         bool _chatGptTemplatesLoaded{ false };
+        size_t _selectedAiChatProvider{ 0 };
 
         void _OnChatGptButtonClick(const IInspectable& sender, const Windows::UI::Xaml::RoutedEventArgs& eventArgs);
         void _OpenChatGptTab(std::wstring_view prompt = {}, std::wstring_view titleOverride = {});
+        void _OpenAiChatTab(size_t providerIdx,
+                            std::wstring_view prompt = {},
+                            std::wstring_view titleOverride = {},
+                            std::wstring_view issueOverride = {},
+                            std::wstring_view groupOverride = {});
         void _ShowChatGptPromptOverlay(std::wstring_view initialPrompt = {}, std::wstring_view titleHint = {});
         void _EnsureChatGptTemplatesLoaded();
         void _SaveChatGptTemplates() const;
         void _ShowChatGptTemplatesOverlay();
         void _OpenExternalBrowser(const std::wstring& url) const;
         std::wstring _BuildChatGptUrl(std::wstring_view prompt) const;
+        std::wstring _BuildAiChatUrl(size_t providerIdx, std::wstring_view prompt) const;
         void _ChatAboutGitHubItem(const GitHubCliHelper::GhItem& item);
         void _ChatAboutAllOpenIssues();
         void _ChatAboutUnmergedPrs();
@@ -676,6 +711,14 @@ namespace winrt::TerminalApp::implementation
         void _OnSidebarTabsModeClick(const IInspectable& sender, const Windows::UI::Xaml::RoutedEventArgs& eventArgs);
         void _OnSidebarGitHubModeClick(const IInspectable& sender, const Windows::UI::Xaml::RoutedEventArgs& eventArgs);
         void _OnSidebarPiosModeClick(const IInspectable& sender, const Windows::UI::Xaml::RoutedEventArgs& eventArgs);
+        void _OnSidebarWatchdogModeClick(const IInspectable& sender, const Windows::UI::Xaml::RoutedEventArgs& eventArgs);
+        void _OnWatchdogSettingsChanged(const IInspectable& sender, const Windows::UI::Xaml::RoutedEventArgs& eventArgs);
+        void _OnWatchdogScanNowClick(const IInspectable& sender, const Windows::UI::Xaml::RoutedEventArgs& eventArgs);
+        void _EnsureWatchdogTimer();
+        void _RunWatchdogTick(bool forceScanIdle);
+        void _SendInputToTab(winrt::com_ptr<Tab> tab, const std::wstring& text);
+        void _AppendWatchdogLog(const std::wstring& entry);
+        void _RebuildWatchdogUI();
         void _UpdateSidebarModeUI();
         void _OnPiosRefreshClick(const IInspectable& sender, const Windows::UI::Xaml::RoutedEventArgs& eventArgs);
         void _OnPiosOnlineOnlyToggled(const IInspectable& sender, const Windows::UI::Xaml::RoutedEventArgs& eventArgs);
@@ -689,6 +732,8 @@ namespace winrt::TerminalApp::implementation
         void _RebuildQuickPromptBar();
         void _InjectQuickPrompt(const std::wstring& text);
         void _OnAddQuickPromptClick(const IInspectable& sender, const Windows::UI::Xaml::RoutedEventArgs& eventArgs);
+        void _OnTerminateCleanupClick(const IInspectable& sender, const Windows::UI::Xaml::RoutedEventArgs& eventArgs);
+        void _ShowTerminateAndCleanupOverlay(winrt::com_ptr<Tab> tab);
         void _ShowQuickPromptEditorOverlay(std::optional<size_t> editIndex = std::nullopt);
         void _InitGitHubSidebar();
         void _RefreshGitHubTree();

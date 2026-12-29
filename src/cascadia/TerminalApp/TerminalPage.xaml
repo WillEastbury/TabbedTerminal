@@ -16,151 +16,99 @@
     <Grid x:Name="Root"
           Background="Transparent">
         <Grid.ColumnDefinitions>
+            <ColumnDefinition x:Name="ActivityRailColumn" Width="Auto" />
+            <ColumnDefinition x:Name="ToolFlyoutColumn" Width="Auto" />
             <ColumnDefinition x:Name="LeftSidebarColumn" Width="Auto" />
             <ColumnDefinition Width="*" />
             <ColumnDefinition x:Name="RightSidebarColumn" Width="0" />
         </Grid.ColumnDefinitions>
 
-        <!-- Vertical Tab Sidebar -->
-        <Grid x:Name="VerticalTabSidebar"
-              Grid.Column="0"
-              MinWidth="48"
-              Width="260"
-              MaxWidth="600"
-              Background="{ThemeResource TabViewBackground}">
-            <Grid.RowDefinitions>
-                <RowDefinition Height="Auto" />
-                <RowDefinition Height="Auto" />
-                <RowDefinition Height="*" />
-                <RowDefinition Height="Auto" />
-                <RowDefinition Height="Auto" />
-            </Grid.RowDefinitions>
-
-            <!-- Mode switcher: Tabs | GitHub | PIOS -->
-            <Grid Grid.Row="0"
-                  Margin="4,4,4,2"
-                  ColumnSpacing="3">
-                <Grid.ColumnDefinitions>
-                    <ColumnDefinition Width="*" />
-                    <ColumnDefinition Width="*" />
-                    <ColumnDefinition Width="*" />
-                </Grid.ColumnDefinitions>
-                <Button x:Name="SidebarTabsModeButton"
-                        Grid.Column="0"
-                        HorizontalAlignment="Stretch"
-                        Padding="4,4"
-                        MinHeight="26"
-                        Click="_OnSidebarTabsModeClick"
-                        ToolTipService.ToolTip="Show Tabs">
-                    <StackPanel Orientation="Horizontal" HorizontalAlignment="Center" Spacing="4">
-                        <TextBlock Text="&#xE7C3;"
-                                   FontFamily="{ThemeResource SymbolThemeFontFamily}"
-                                   FontSize="10.5" />
-                        <TextBlock Text="Tabs"
-                                   FontSize="10.5" />
-                    </StackPanel>
-                </Button>
+        <!-- Far-left Activity Rail: GitHub & PIOS flyout toggles -->
+        <Border x:Name="ActivityRail"
+                Grid.Column="0"
+                Width="40"
+                BorderThickness="0,0,1,0"
+                BorderBrush="{ThemeResource DividerStrokeColorDefaultBrush}"
+                Background="{ThemeResource TabViewBackground}">
+            <StackPanel Orientation="Vertical"
+                        Spacing="4"
+                        Margin="4,6,4,4"
+                        HorizontalAlignment="Center">
                 <Button x:Name="SidebarGitHubModeButton"
-                        Grid.Column="1"
-                        HorizontalAlignment="Stretch"
-                        Padding="4,4"
-                        MinHeight="26"
+                        Width="32"
+                        Height="34"
+                        Padding="0"
                         Click="_OnSidebarGitHubModeClick"
-                        ToolTipService.ToolTip="SmoofOS Pull Requests &amp; Issues (gh)">
-                    <StackPanel Orientation="Horizontal" HorizontalAlignment="Center" Spacing="4">
-                        <TextBlock Text="&#xE8F1;"
-                                   FontFamily="{ThemeResource SymbolThemeFontFamily}"
-                                   FontSize="10.5" />
-                        <TextBlock Text="GitHub"
-                                   FontSize="10.5" />
-                    </StackPanel>
+                        ToolTipService.ToolTip="GitHub PRs &amp; Issues (toggle flyout)">
+                    <FontIcon FontFamily="{ThemeResource SymbolThemeFontFamily}"
+                              Glyph="&#xE8F1;"
+                              FontSize="14" />
                 </Button>
                 <Button x:Name="SidebarPiosModeButton"
-                        Grid.Column="2"
-                        HorizontalAlignment="Stretch"
-                        Padding="4,4"
-                        MinHeight="26"
+                        Width="32"
+                        Height="34"
+                        Padding="0"
                         Click="_OnSidebarPiosModeClick"
-                        ToolTipService.ToolTip="PIOS Cluster Nodes (192.168.0.200–210)">
-                    <StackPanel Orientation="Horizontal" HorizontalAlignment="Center" Spacing="4">
-                        <TextBlock Text="&#xE839;"
-                                   FontFamily="{ThemeResource SymbolThemeFontFamily}"
-                                   FontSize="10.5" />
-                        <TextBlock Text="PIOS"
-                                   FontSize="10.5" />
-                    </StackPanel>
+                        ToolTipService.ToolTip="PIOS Cluster Nodes 192.168.0.200–210 (toggle flyout)">
+                    <FontIcon FontFamily="{ThemeResource SymbolThemeFontFamily}"
+                              Glyph="&#xE839;"
+                              FontSize="14" />
                 </Button>
-            </Grid>
+                <Button x:Name="SidebarWatchdogModeButton"
+                        Width="32"
+                        Height="34"
+                        Padding="0"
+                        Click="_OnSidebarWatchdogModeClick"
+                        ToolTipService.ToolTip="Agent Watchdog — periodic completion scan (toggle flyout)">
+                    <FontIcon FontFamily="{ThemeResource SymbolThemeFontFamily}"
+                              Glyph="&#xE99A;"
+                              FontSize="14" />
+                </Button>
+            </StackPanel>
+        </Border>
 
-            <!-- Grouping / Ordering toolbar -->
-            <Grid x:Name="SidebarTabsToolbar"
-                  Grid.Row="1"
-                  Margin="4,2,4,2">
-                <Grid.ColumnDefinitions>
-                    <ColumnDefinition Width="*" />
-                    <ColumnDefinition Width="*" />
-                    <ColumnDefinition Width="Auto" />
-                </Grid.ColumnDefinitions>
-                <ComboBox x:Name="SidebarGroupByCombo"
-                          Grid.Column="0"
-                          HorizontalAlignment="Stretch"
-                          Margin="0,0,3,0"
-                          FontSize="11"
-                          MinHeight="26"
-                          Padding="6,2"
-                          SelectionChanged="_OnSidebarGroupByChanged"
-                          ToolTipService.ToolTip="Group tabs">
-                    <ComboBoxItem Content="By Console" />
-                    <ComboBoxItem Content="By Swarm" />
-                    <ComboBoxItem Content="By Folder" />
-                    <ComboBoxItem Content="Flat" />
-                    <ComboBoxItem Content="Swarm → Issue" />
-                </ComboBox>
-                <ComboBox x:Name="SidebarSortByCombo"
-                          Grid.Column="1"
-                          HorizontalAlignment="Stretch"
-                          Margin="0,0,3,0"
-                          FontSize="11"
-                          MinHeight="26"
-                          Padding="6,2"
-                          SelectionChanged="_OnSidebarSortByChanged"
-                          ToolTipService.ToolTip="Order tabs">
-                    <ComboBoxItem Content="Manual" />
-                    <ComboBoxItem Content="Title" />
-                    <ComboBoxItem Content="Console" />
-                    <ComboBoxItem Content="Issue" />
-                    <ComboBoxItem Content="Folder" />
-                </ComboBox>
-                <Button x:Name="SidebarCollapseToggleButton"
-                        Grid.Column="2"
-                        Padding="6,4"
-                        MinWidth="26"
-                        MinHeight="26"
-                        Click="_OnSidebarCollapseToggleClick"
-                        Content="&#xE70D;"
-                        FontFamily="{ThemeResource SymbolThemeFontFamily}"
-                        FontSize="11"
-                        ToolTipService.ToolTip="Collapse / Expand All Groups" />
-            </Grid>
+        <!-- Collapsible Flyout Drawer for GitHub & PIOS (never masks the Tabs sidebar) -->
+        <Border x:Name="ToolFlyoutDrawer"
+                Grid.Column="1"
+                Width="310"
+                Visibility="Collapsed"
+                BorderThickness="0,0,1,0"
+                BorderBrush="{ThemeResource DividerStrokeColorDefaultBrush}"
+                Background="{ThemeResource TabViewBackground}">
+            <Grid>
+                <Grid.RowDefinitions>
+                    <RowDefinition Height="Auto" />
+                    <RowDefinition Height="*" />
+                </Grid.RowDefinitions>
 
-            <ListView x:Name="VerticalTabListView"
-                      Grid.Row="2"
-                      Padding="4"
-                      SelectionMode="Single"
-                      SelectionChanged="_OnVerticalTabSelectionChanged">
-                <ListView.ItemContainerStyle>
-                    <Style TargetType="ListViewItem">
-                        <Setter Property="HorizontalContentAlignment" Value="Stretch" />
-                        <Setter Property="Padding" Value="2,2" />
-                        <Setter Property="MinHeight" Value="30" />
-                    </Style>
-                </ListView.ItemContainerStyle>
-            </ListView>
+                <Grid Grid.Row="0"
+                      Margin="8,6,4,4">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="*" />
+                        <ColumnDefinition Width="Auto" />
+                    </Grid.ColumnDefinitions>
+                    <TextBlock x:Name="ToolFlyoutTitleText"
+                               Grid.Column="0"
+                               FontSize="12"
+                               FontWeight="SemiBold"
+                               VerticalAlignment="Center"
+                               TextTrimming="CharacterEllipsis" />
+                    <Button x:Name="ToolFlyoutCloseButton"
+                            Grid.Column="1"
+                            Padding="6,4"
+                            MinWidth="26"
+                            MinHeight="26"
+                            Click="_OnSidebarTabsModeClick"
+                            Content="&#xE711;"
+                            FontFamily="{ThemeResource SymbolThemeFontFamily}"
+                            FontSize="10"
+                            ToolTipService.ToolTip="Close panel" />
+                </Grid>
 
-            <!-- GitHub PRs & Issues tree panel -->
-            <Grid x:Name="GitHubSidebarPanel"
-                  Grid.Row="2"
-                  Visibility="Collapsed">
+                <!-- GitHub PRs & Issues tree panel -->
+                <Grid x:Name="GitHubSidebarPanel"
+                      Grid.Row="1"
+                      Visibility="Collapsed">
                 <Grid.RowDefinitions>
                     <RowDefinition Height="Auto" />
                     <RowDefinition Height="Auto" />
@@ -267,7 +215,7 @@
 
             <!-- PIOS Development Cluster panel (192.168.0.200-210) -->
             <Grid x:Name="PiosSidebarPanel"
-                  Grid.Row="2"
+                  Grid.Row="1"
                   Visibility="Collapsed">
                 <Grid.RowDefinitions>
                     <RowDefinition Height="Auto" />
@@ -341,8 +289,205 @@
                 </ListView>
             </Grid>
 
+            <!-- Agent Watchdog supervisor panel -->
+            <Grid x:Name="WatchdogSidebarPanel"
+                  Grid.Row="1"
+                  Visibility="Collapsed">
+                <Grid.RowDefinitions>
+                    <RowDefinition Height="Auto" />
+                    <RowDefinition Height="Auto" />
+                    <RowDefinition Height="*" />
+                    <RowDefinition Height="150" />
+                </Grid.RowDefinitions>
+
+                <Grid Grid.Row="0"
+                      Margin="6,2,6,4"
+                      ColumnSpacing="4">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="Auto" />
+                        <ColumnDefinition Width="*" />
+                        <ColumnDefinition Width="Auto" />
+                        <ColumnDefinition Width="Auto" />
+                    </Grid.ColumnDefinitions>
+                    <CheckBox x:Name="WatchdogEnabledCheck"
+                              Grid.Column="0"
+                              Content="Auto"
+                              FontSize="11"
+                              MinWidth="0"
+                              VerticalAlignment="Center"
+                              Checked="_OnWatchdogSettingsChanged"
+                              Unchecked="_OnWatchdogSettingsChanged"
+                              ToolTipService.ToolTip="Periodically check idle agents for completion outcome" />
+                    <ComboBox x:Name="WatchdogIntervalCombo"
+                              Grid.Column="1"
+                              HorizontalAlignment="Stretch"
+                              FontSize="10.5"
+                              MinHeight="24"
+                              Padding="6,2"
+                              SelectedIndex="1"
+                              SelectionChanged="_OnWatchdogSettingsChanged"
+                              ToolTipService.ToolTip="Interval between watchdog checks">
+                        <ComboBoxItem Content="30s" />
+                        <ComboBoxItem Content="60s" />
+                        <ComboBoxItem Content="2m" />
+                        <ComboBoxItem Content="5m" />
+                    </ComboBox>
+                    <ComboBox x:Name="WatchdogMaxNudgesCombo"
+                              Grid.Column="2"
+                              FontSize="10.5"
+                              MinHeight="24"
+                              MinWidth="48"
+                              Padding="6,2"
+                              SelectedIndex="1"
+                              SelectionChanged="_OnWatchdogSettingsChanged"
+                              ToolTipService.ToolTip="Max Not-Finished continue nudges before signaling attention">
+                        <ComboBoxItem Content="3x" />
+                        <ComboBoxItem Content="4x" />
+                    </ComboBox>
+                    <Button x:Name="WatchdogScanNowButton"
+                            Grid.Column="3"
+                            Content="Scan"
+                            FontSize="10.5"
+                            Padding="8,3"
+                            MinHeight="24"
+                            Click="_OnWatchdogScanNowClick"
+                            ToolTipService.ToolTip="Scan idle agents now" />
+                </Grid>
+
+                <TextBlock x:Name="WatchdogStatusText"
+                           Grid.Row="1"
+                           Margin="6,0,6,4"
+                           FontSize="10.5"
+                           Opacity="0.78"
+                           TextTrimming="CharacterEllipsis"
+                           Text="Auto-Scan OFF" />
+
+                <ListView x:Name="WatchdogAgentsListView"
+                          Grid.Row="2"
+                          Padding="4"
+                          SelectionMode="None">
+                    <ListView.ItemContainerStyle>
+                        <Style TargetType="ListViewItem">
+                            <Setter Property="HorizontalContentAlignment" Value="Stretch" />
+                            <Setter Property="Padding" Value="1,1" />
+                            <Setter Property="MinHeight" Value="24" />
+                        </Style>
+                    </ListView.ItemContainerStyle>
+                </ListView>
+
+                <Border Grid.Row="3"
+                        BorderThickness="0,1,0,0"
+                        BorderBrush="{ThemeResource DividerStrokeColorDefaultBrush}">
+                    <Grid>
+                        <Grid.RowDefinitions>
+                            <RowDefinition Height="Auto" />
+                            <RowDefinition Height="*" />
+                        </Grid.RowDefinitions>
+                        <TextBlock Grid.Row="0"
+                                   Text="Recent Watchdog Log"
+                                   FontSize="10"
+                                   FontWeight="SemiBold"
+                                   Opacity="0.72"
+                                   Margin="6,4,6,2" />
+                        <ListView x:Name="WatchdogLogListView"
+                                  Grid.Row="1"
+                                  Padding="4,0,4,4"
+                                  SelectionMode="None">
+                            <ListView.ItemContainerStyle>
+                                <Style TargetType="ListViewItem">
+                                    <Setter Property="HorizontalContentAlignment" Value="Stretch" />
+                                    <Setter Property="Padding" Value="2,1" />
+                                    <Setter Property="MinHeight" Value="18" />
+                                </Style>
+                            </ListView.ItemContainerStyle>
+                        </ListView>
+                    </Grid>
+                </Border>
+            </Grid>
+            </Grid>
+        </Border>
+
+        <!-- Vertical Tab Sidebar (always visible alongside Activity Rail & Flyout) -->
+        <Grid x:Name="VerticalTabSidebar"
+              Grid.Column="2"
+              MinWidth="48"
+              Width="260"
+              MaxWidth="600"
+              Background="{ThemeResource TabViewBackground}">
+            <Grid.RowDefinitions>
+                <RowDefinition Height="Auto" />
+                <RowDefinition Height="*" />
+                <RowDefinition Height="Auto" />
+                <RowDefinition Height="Auto" />
+            </Grid.RowDefinitions>
+
+            <!-- Grouping / Ordering toolbar -->
+            <Grid x:Name="SidebarTabsToolbar"
+                  Grid.Row="0"
+                  Margin="4,4,4,2">
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="*" />
+                    <ColumnDefinition Width="*" />
+                    <ColumnDefinition Width="Auto" />
+                </Grid.ColumnDefinitions>
+                <ComboBox x:Name="SidebarGroupByCombo"
+                          Grid.Column="0"
+                          HorizontalAlignment="Stretch"
+                          Margin="0,0,3,0"
+                          FontSize="11"
+                          MinHeight="26"
+                          Padding="6,2"
+                          SelectionChanged="_OnSidebarGroupByChanged"
+                          ToolTipService.ToolTip="Group tabs">
+                    <ComboBoxItem Content="By Console" />
+                    <ComboBoxItem Content="By Swarm" />
+                    <ComboBoxItem Content="By Folder" />
+                    <ComboBoxItem Content="Flat" />
+                    <ComboBoxItem Content="Swarm → Issue" />
+                </ComboBox>
+                <ComboBox x:Name="SidebarSortByCombo"
+                          Grid.Column="1"
+                          HorizontalAlignment="Stretch"
+                          Margin="0,0,3,0"
+                          FontSize="11"
+                          MinHeight="26"
+                          Padding="6,2"
+                          SelectionChanged="_OnSidebarSortByChanged"
+                          ToolTipService.ToolTip="Order tabs">
+                    <ComboBoxItem Content="Manual" />
+                    <ComboBoxItem Content="Title" />
+                    <ComboBoxItem Content="Console" />
+                    <ComboBoxItem Content="Issue" />
+                    <ComboBoxItem Content="Folder" />
+                </ComboBox>
+                <Button x:Name="SidebarCollapseToggleButton"
+                        Grid.Column="2"
+                        Padding="6,4"
+                        MinWidth="26"
+                        MinHeight="26"
+                        Click="_OnSidebarCollapseToggleClick"
+                        Content="&#xE70D;"
+                        FontFamily="{ThemeResource SymbolThemeFontFamily}"
+                        FontSize="11"
+                        ToolTipService.ToolTip="Collapse / Expand All Groups" />
+            </Grid>
+
+            <ListView x:Name="VerticalTabListView"
+                      Grid.Row="1"
+                      Padding="4"
+                      SelectionMode="Single"
+                      SelectionChanged="_OnVerticalTabSelectionChanged">
+                <ListView.ItemContainerStyle>
+                    <Style TargetType="ListViewItem">
+                        <Setter Property="HorizontalContentAlignment" Value="Stretch" />
+                        <Setter Property="Padding" Value="2,2" />
+                        <Setter Property="MinHeight" Value="30" />
+                    </Style>
+                </ListView.ItemContainerStyle>
+            </ListView>
+
             <!-- Compact action row 1: [+] [Agent] [Sessions] -->
-            <Grid Grid.Row="3"
+            <Grid Grid.Row="2"
                   Margin="4,3,4,2"
                   ColumnSpacing="3">
                 <Grid.ColumnDefinitions>
@@ -392,8 +537,8 @@
                 </Button>
             </Grid>
 
-            <!-- Compact action row 2: [Web] [ChatGPT] [↻] [⚙] -->
-            <Grid Grid.Row="4"
+            <!-- Compact action row 2: [Web] [AI Chat] [↻] [⚙] -->
+            <Grid Grid.Row="3"
                   Margin="4,0,4,5"
                   ColumnSpacing="3">
                 <Grid.ColumnDefinitions>
@@ -423,12 +568,12 @@
                         Padding="4,4"
                         HorizontalAlignment="Stretch"
                         Click="_OnChatGptButtonClick"
-                        ToolTipService.ToolTip="Open ChatGPT (www.chatgpt.com) in a terminal tab">
+                        ToolTipService.ToolTip="Ask AI (ChatGPT, Claude, Gemini, Grok, Perplexity, Copilot) — right-click for sites &amp; templates">
                     <StackPanel Orientation="Horizontal" HorizontalAlignment="Center" Spacing="4">
                         <TextBlock Text="&#xE8BD;"
                                    FontFamily="{ThemeResource SymbolThemeFontFamily}"
                                    FontSize="11" />
-                        <TextBlock Text="ChatGPT"
+                        <TextBlock Text="AI Chat"
                                    FontSize="10.5" />
                     </StackPanel>
                 </Button>
@@ -456,7 +601,7 @@
 
         <!-- Resize grip between sidebar and content -->
         <Border x:Name="SidebarResizeGrip"
-                Grid.Column="0"
+                Grid.Column="2"
                 Width="4"
                 HorizontalAlignment="Right"
                 Background="Transparent"
@@ -467,7 +612,7 @@
                 PointerReleased="_OnSidebarResizePointerReleased" />
 
         <!-- Main content area -->
-        <Grid Grid.Column="1">
+        <Grid Grid.Column="3">
             <Grid.RowDefinitions>
                 <RowDefinition Height="Auto" />
                 <RowDefinition Height="Auto" />
@@ -491,6 +636,7 @@
                         <Grid.ColumnDefinitions>
                             <ColumnDefinition Width="*" />
                             <ColumnDefinition Width="Auto" />
+                            <ColumnDefinition Width="Auto" />
                         </Grid.ColumnDefinitions>
                         <ScrollViewer Grid.Column="0"
                                       HorizontalScrollBarVisibility="Auto"
@@ -509,6 +655,23 @@
                                 FontFamily="{ThemeResource SymbolThemeFontFamily}"
                                 FontSize="11"
                                 ToolTipService.ToolTip="Add Quick Prompt Template" />
+                        <Button x:Name="TerminateCleanupButton"
+                                Grid.Column="2"
+                                Padding="8,3"
+                                MinHeight="24"
+                                FontSize="11"
+                                Background="#40E11D48"
+                                BorderBrush="#90E11D48"
+                                Click="_OnTerminateCleanupClick"
+                                ToolTipService.ToolTip="Kill agent process, deregister from auto-restore, and remove/prune its git worktree">
+                            <StackPanel Orientation="Horizontal"
+                                        Spacing="4">
+                                <FontIcon FontFamily="{ThemeResource SymbolThemeFontFamily}"
+                                          Glyph="&#xE74D;"
+                                          FontSize="11" />
+                                <TextBlock Text="Terminate &amp; Cleanup" />
+                            </StackPanel>
+                        </Button>
                     </Grid>
                 </Border>
                 <mux:InfoBar x:Name="KeyboardServiceWarningInfoBar"
@@ -790,7 +953,7 @@
 
         <!-- In-tree modal overlay for dialogs with TextBox input (XAML Islands ContentDialog swallows TextBox keypresses) -->
         <Grid x:Name="ModalOverlayHost"
-              Grid.ColumnSpan="3"
+              Grid.ColumnSpan="5"
               Visibility="Collapsed"
               Background="#88000000"
               HorizontalAlignment="Stretch"

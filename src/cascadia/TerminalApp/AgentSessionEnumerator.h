@@ -2183,6 +2183,320 @@ namespace AgentSessionEnumerator
         }
     }
 
+    struct GitWorktreeTarget
+    {
+        bool isWorktree{ false };
+        std::wstring worktreeRoot;
+        std::wstring mainRepoRoot;
+        std::wstring worktreeName;
+        std::wstring branch;
+    };
+
+    inline GitWorktreeTarget ResolveGitWorktreeTarget(std::wstring_view folderPath)
+    {
+        GitWorktreeTarget out{};
+        try
+        {
+            const std::wstring cleaned = detail::CleanPath(folderPath);
+            if (cleaned.empty())
+            {
+                return out;
+            }
+            std::error_code ec;
+            detail::fs::path dir(cleaned);
+            if (!detail::fs::exists(dir, ec))
+            {
+                return out;
+            }
+            if (!detail::fs::is_directory(dir, ec))
+            {
+                dir = dir.parent_path();
+            }
+
+            for (int depth = 0; depth < 6 && !dir.empty(); ++depth)
+            {
+                const detail::fs::path candidate = dir / L".git";
+                if (detail::fs::exists(candidate, ec))
+                {
+                    if (detail::fs::is_directory(candidate, ec))
+                    {
+                        // Primary checkout — never treat as a removable linked worktree.
+                        return GitWorktreeTarget{};
+                    }
+                    if (!detail::fs::is_regular_file(candidate, ec))
+                    {
+                        return GitWorktreeTarget{};
+                    }
+
+                    const std::string bytes = detail::ReadSmallFileBytes(candidate.wstring(), 4096);
+                    const std::wstring content = detail::TrimW(detail::Utf8ToWide(bytes));
+                    const auto low = detail::ToLowerW(content);
+                    if (low.rfind(L"gitdir:", 0) != 0)
+                    {
+                        return GitWorktreeTarget{};
+                    }
+
+                    const std::wstring targetStr = detail::TrimW(content.substr(7));
+                    detail::fs::path gitDir(targetStr);
+                    if (gitDir.is_relative())
+                    {
+                        gitDir = dir / gitDir;
+                    }
+                    gitDir = gitDir.lexically_normal();
+
+                    const std::wstring gdStr = detail::CleanPath(gitDir.wstring());
+                    const std::wstring gdLow = detail::ToLowerW(gdStr);
+                    const auto wtPos = gdLow.find(L"\\worktrees\\");
+                    if (wtPos == std::wstring::npos)
+                    {
+                        return GitWorktreeTarget{};
+                    }
+                    std::wstring wtName = gdStr.substr(wtPos + 11);
+                    const auto nextSlash = wtName.find(L'\\');
+                    if (nextSlash != std::wstring::npos)
+                    {
+                        wtName = wtName.substr(0, nextSlash);
+                    }
+
+                    detail::fs::path commonGitDir = gitDir.parent_path().parent_path();
+                    const detail::fs::path commonDirFile = gitDir / L"commondir";
+                    if (detail::fs::exists(commonDirFile, ec))
+                    {
+                        const std::wstring rel = detail::TrimW(detail::Utf8ToWide(detail::ReadSmallFileBytes(commonDirFile.wstring(), 512)));
+                        if (!rel.empty())
+                        {
+                            detail::fs::path cd(rel);
+                            if (cd.is_relative())
+                            {
+                                cd = gitDir / cd;
+                            }
+                            commonGitDir = cd.lexically_normal();
+                        }
+                    }
+
+                    std::wstring mainRepoRoot;
+                    if (detail::ToLowerW(commonGitDir.filename().wstring()) == L".git")
+                    {
+                        mainRepoRoot = detail::CleanPath(commonGitDir.parent_path().wstring());
+                    }
+
+                    const std::wstring worktreeRoot = detail::CleanPath(dir.wstring());
+
+                    std::wstring branch;
+                    const std::wstring headPath = (gitDir / L"HEAD").wstring();
+                    const std::wstring head = detail::TrimW(detail::Utf8ToWide(detail::ReadSmallFileBytes(headPath, 1024)));
+                    if (head.rfind(L"ref: refs/heads/", 0) == 0)
+                    {
+                        branch = detail::TrimW(head.substr(16));
+                    }
+                    else if (head.rfind(L"ref: ", 0) == 0)
+                    {
+                        branch = detail::TrimW(head.substr(5));
+                    }
+                    else if (head.size() >= 7)
+                    {
+                        branch = L"@" + head.substr(0, 7);
+                    }
+
+                    if (!worktreeRoot.empty() &&
+                        !mainRepoRoot.empty() &&
+                        detail::ToLowerW(worktreeRoot) != detail::ToLowerW(mainRepoRoot) &&
+                        detail::fs::is_regular_file(detail::fs::path(worktreeRoot) / L".git", ec))
+                    {
+                        out.isWorktree = true;
+                        out.worktreeRoot = worktreeRoot;
+                        out.mainRepoRoot = mainRepoRoot;
+                        out.worktreeName = wtName;
+                        out.branch = branch;
+                    }
+                    break;
+                }
+                const auto parent = dir.parent_path();
+                if (parent == dir)
+                {
+                    break;
+                }
+                dir = parent;
+            }
+        }
+        catch (...) {}
+        return out;
+    }
+
+    inline bool RemoveAndPruneGitWorktree(const GitWorktreeTarget& target, std::wstring& outMessage)
+    {
+        outMessage.clear();
+        try
+        {
+            if (!target.isWorktree || target.worktreeRoot.empty() || target.mainRepoRoot.empty())
+            {
+                outMessage = L"Invalid worktree target";
+                return false;
+            }
+            if (detail::ToLowerW(target.worktreeRoot) == detail::ToLowerW(target.mainRepoRoot))
+            {
+                outMessage = L"Refusing to delete primary git repository";
+                return false;
+            }
+
+            std::error_code ec;
+            if (detail::fs::exists(target.worktreeRoot, ec) &&
+                detail::fs::is_directory(detail::fs::path(target.worktreeRoot) / L".git", ec))
+            {
+                outMessage = L"Refusing to delete primary git repository";
+                return false;
+            }
+
+            auto runGit = [](std::wstring cmdLine, std::string& outText) -> DWORD {
+                outText.clear();
+                SECURITY_ATTRIBUTES sa{};
+                sa.nLength = sizeof(sa);
+                sa.bInheritHandle = TRUE;
+                HANDLE hRead = nullptr, hWrite = nullptr;
+                if (!CreatePipe(&hRead, &hWrite, &sa, 0))
+                {
+                    return 1;
+                }
+                SetHandleInformation(hRead, HANDLE_FLAG_INHERIT, 0);
+                STARTUPINFOW si{};
+                si.cb = sizeof(si);
+                si.dwFlags = STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW;
+                si.wShowWindow = SW_HIDE;
+                si.hStdOutput = hWrite;
+                si.hStdError = hWrite;
+                PROCESS_INFORMATION pi{};
+                if (!CreateProcessW(nullptr, cmdLine.data(), nullptr, nullptr, TRUE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi))
+                {
+                    CloseHandle(hWrite);
+                    CloseHandle(hRead);
+                    return 1;
+                }
+                CloseHandle(hWrite);
+                char buf[2048];
+                DWORD rd = 0;
+                const uint64_t deadline = GetTickCount64() + 15000;
+                while (true)
+                {
+                    DWORD avail = 0;
+                    if (PeekNamedPipe(hRead, nullptr, 0, nullptr, &avail, nullptr) && avail > 0)
+                    {
+                        if (ReadFile(hRead, buf, (std::min)(avail, static_cast<DWORD>(sizeof(buf))), &rd, nullptr) && rd > 0)
+                        {
+                            if (outText.size() < 16384) outText.append(buf, rd);
+                            continue;
+                        }
+                    }
+                    if (WaitForSingleObject(pi.hProcess, 50) == WAIT_OBJECT_0)
+                    {
+                        while (ReadFile(hRead, buf, sizeof(buf), &rd, nullptr) && rd > 0)
+                        {
+                            if (outText.size() < 16384) outText.append(buf, rd);
+                        }
+                        break;
+                    }
+                    if (GetTickCount64() >= deadline)
+                    {
+                        TerminateProcess(pi.hProcess, 1);
+                        break;
+                    }
+                }
+                DWORD exitCode = 1;
+                GetExitCodeProcess(pi.hProcess, &exitCode);
+                CloseHandle(hRead);
+                CloseHandle(pi.hThread);
+                CloseHandle(pi.hProcess);
+                return exitCode;
+            };
+
+            auto clearReadOnlyRecursive = [](const detail::fs::path& root) {
+                std::error_code iterEc;
+                const auto opts = detail::fs::directory_options::skip_permission_denied;
+                const DWORD rootAttrs = GetFileAttributesW(root.c_str());
+                if (rootAttrs != INVALID_FILE_ATTRIBUTES && (rootAttrs & FILE_ATTRIBUTE_READONLY))
+                {
+                    SetFileAttributesW(root.c_str(), rootAttrs & ~FILE_ATTRIBUTE_READONLY);
+                }
+                for (const auto& entry : detail::fs::recursive_directory_iterator(root, opts, iterEc))
+                {
+                    const auto p = entry.path();
+                    const DWORD attrs = GetFileAttributesW(p.c_str());
+                    if (attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_READONLY))
+                    {
+                        SetFileAttributesW(p.c_str(), attrs & ~FILE_ATTRIBUTE_READONLY);
+                    }
+                }
+            };
+
+            // Give the terminated ConPTY child process tree a moment to release handles/CWD.
+            Sleep(400);
+
+            std::string lastGitOut;
+            std::error_code rmEc;
+            for (int attempt = 0; attempt < 6; ++attempt)
+            {
+                if (attempt > 0)
+                {
+                    Sleep(600);
+                }
+                std::string gitOut;
+                runGit(L"git.exe -C \"" + target.mainRepoRoot + L"\" worktree remove --force \"" + target.worktreeRoot + L"\"", gitOut);
+                if (!gitOut.empty())
+                {
+                    lastGitOut = gitOut;
+                }
+
+                ec.clear();
+                if (detail::fs::exists(target.worktreeRoot, ec))
+                {
+                    clearReadOnlyRecursive(target.worktreeRoot);
+                    rmEc.clear();
+                    detail::fs::remove_all(target.worktreeRoot, rmEc);
+                }
+
+                ec.clear();
+                if (!detail::fs::exists(target.worktreeRoot, ec))
+                {
+                    break;
+                }
+            }
+
+            std::string pruneOut;
+            runGit(L"git.exe -C \"" + target.mainRepoRoot + L"\" worktree prune", pruneOut);
+
+            ec.clear();
+            if (!detail::fs::exists(target.worktreeRoot, ec))
+            {
+                if (!target.worktreeName.empty())
+                {
+                    const auto metaDir = detail::fs::path(target.mainRepoRoot) / L".git" / L"worktrees" / target.worktreeName;
+                    std::error_code metaEc;
+                    if (detail::fs::exists(metaDir, metaEc))
+                    {
+                        clearReadOnlyRecursive(metaDir);
+                        detail::fs::remove_all(metaDir, metaEc);
+                    }
+                }
+                outMessage = L"Removed and deregistered worktree: " + target.worktreeRoot;
+                return true;
+            }
+
+            std::wstring detailMsg = detail::TrimW(detail::Utf8ToWide(lastGitOut));
+            if (detailMsg.empty() && rmEc)
+            {
+                detailMsg = detail::Utf8ToWide(rmEc.message());
+            }
+            outMessage = L"Could not fully remove worktree (a process may still hold a handle on " +
+                         target.worktreeRoot + L")." +
+                         (detailMsg.empty() ? L"" : (L"\n" + detailMsg));
+            return false;
+        }
+        catch (...)
+        {
+            outMessage = L"Unexpected error removing git worktree";
+            return false;
+        }
+    }
+
     struct GitFileChange
     {
         std::wstring statusCode;

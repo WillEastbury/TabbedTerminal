@@ -1242,6 +1242,12 @@ namespace winrt::TerminalApp::implementation
         return _capturedGitHubRefs;
     }
 
+    std::wstring Tab::GetRecentPtyOutput() const
+    {
+        std::lock_guard<std::mutex> lock(_ghRefsMutex);
+        return _ptyWatchdogBuf;
+    }
+
     std::wstring Tab::GetLiveRepoSlug() const
     {
         std::lock_guard<std::mutex> lock(_ghRefsMutex);
@@ -2043,6 +2049,13 @@ namespace winrt::TerminalApp::implementation
                                     tab->_ptyScanTail = combined;
                                 }
                                 tailCopy = tab->_ptyScanTail;
+                                tab->_ptyWatchdogBuf.append(reinterpret_cast<const wchar_t*>(output.data()), output.size());
+                                constexpr size_t kWatchdogBufLen = 8192;
+                                if (tab->_ptyWatchdogBuf.size() > kWatchdogBufLen)
+                                {
+                                    tab->_ptyWatchdogBuf.erase(0, tab->_ptyWatchdogBuf.size() - kWatchdogBufLen);
+                                }
+                                tab->_ptyOutputSeq.fetch_add(1, std::memory_order_relaxed);
                             }
                             tab->_ptyLooksWaiting.store(AgentSessionEnumerator::LooksLikeWaitingPrompt(tailCopy), std::memory_order_relaxed);
                             // Defer GitHub PR/issue ref capture until startup session recovery settles
