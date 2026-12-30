@@ -270,6 +270,8 @@ namespace winrt::TerminalApp::implementation
         std::unordered_set<std::wstring> _lastRenderedCollapsedGroups;
         SidebarGroupMode _lastRenderedGroupMode{ SidebarGroupMode::ByConsole };
         std::vector<std::wstring> _sidebarGroupOrder;
+        std::vector<std::wstring> _customSwarms;
+        winrt::weak_ref<Tab> _draggedSidebarTab{ nullptr };
         std::vector<winrt::weak_ref<Tab>> _verticalDisplayTabs;
         std::vector<std::wstring> _verticalDisplayHeaders;
         std::vector<std::wstring> _lastRenderedRefKeys;
@@ -576,6 +578,11 @@ namespace winrt::TerminalApp::implementation
         void _MoveSidebarGroup(const std::wstring& groupKey, int delta);
         void _AssignSwarmIdToAllUngrouped(const std::wstring& swarmId);
         void _ShowAssignUngroupedSwarmOverlay();
+        void _OnNewSwarmButtonClick(const IInspectable& sender, const Windows::UI::Xaml::RoutedEventArgs& eventArgs);
+        void _ShowCreateEmptySwarmOverlay();
+        void _CreateEmptySwarm(const std::wstring& swarmName);
+        void _DeleteEmptySwarm(const std::wstring& swarmName);
+        void _MoveTabToSwarm(winrt::com_ptr<Tab> tab, const std::wstring& targetSwarm);
         void _MoveTabInSidebar(const winrt::com_ptr<Tab>& tabImpl, int delta);
         void _LoadSidebarPreferences();
         void _SaveSidebarPreferences() const;
@@ -640,6 +647,7 @@ namespace winrt::TerminalApp::implementation
         bool _ghPrsExpanded{ true };
         bool _ghIssuesExpanded{ true };
         uint64_t _ghLoadGeneration{ 0 };
+        int _ghSortMode{ 0 };
         std::vector<GitHubCliHelper::RepoMapping> _ghRepos;
         std::wstring _ghSelectedRepo{ L"WillEastbury/SmoofOS" };
         std::wstring _ghSelectedState{ L"open" };
@@ -692,19 +700,25 @@ namespace winrt::TerminalApp::implementation
                             std::wstring_view titleOverride = {},
                             std::wstring_view issueOverride = {},
                             std::wstring_view groupOverride = {});
-        void _ShowChatGptPromptOverlay(std::wstring_view initialPrompt = {}, std::wstring_view titleHint = {});
+        void _ShowChatGptPromptOverlay(std::wstring_view initialPrompt = {},
+                                       std::wstring_view titleHint = {},
+                                       std::wstring_view groupHint = {},
+                                       std::wstring_view issueHint = {});
         void _EnsureChatGptTemplatesLoaded();
         void _SaveChatGptTemplates() const;
         void _ShowChatGptTemplatesOverlay();
         void _OpenExternalBrowser(const std::wstring& url) const;
         std::wstring _BuildChatGptUrl(std::wstring_view prompt) const;
         std::wstring _BuildAiChatUrl(size_t providerIdx, std::wstring_view prompt) const;
-        void _ChatAboutGitHubItem(const GitHubCliHelper::GhItem& item);
+        void _ChatAboutGitHubItem(const GitHubCliHelper::GhItem& item, std::wstring_view groupOverride = {});
         void _ChatAboutAllOpenIssues();
         void _ChatAboutUnmergedPrs();
         void _ShowAgentSessionPicker();
         void _LaunchAgentSession(const AgentSessionEnumerator::AgentSessionInfo& session, bool yolo);
-        winrt::TerminalApp::Tab _CreateWebViewTab(const winrt::hstring& url, const winrt::hstring& title);
+        winrt::TerminalApp::Tab _CreateWebViewTab(const winrt::hstring& url,
+                                                  const winrt::hstring& title,
+                                                  std::wstring_view issueOverride = {},
+                                                  std::wstring_view groupOverride = {});
         void _CreateWin32AppTab(const winrt::hstring& executable, const winrt::hstring& title, const winrt::hstring& args = L"");
 
         // GitHub PRs & Issues sidebar
@@ -740,6 +754,8 @@ namespace winrt::TerminalApp::implementation
         void _RebuildGitHubTreeUI();
         void _OnGitHubRepoChanged(const IInspectable& sender, const Windows::UI::Xaml::Controls::SelectionChangedEventArgs& args);
         void _OnGitHubStateChanged(const IInspectable& sender, const Windows::UI::Xaml::Controls::SelectionChangedEventArgs& args);
+        void _OnGitHubSortChanged(const IInspectable& sender, const Windows::UI::Xaml::Controls::SelectionChangedEventArgs& args);
+        std::wstring _FindSwarmLabelForIssue(int issueNumber) const;
         void _OnGitHubSearchChanged(const IInspectable& sender, const Windows::UI::Xaml::Controls::TextChangedEventArgs& args);
         void _OnGitHubRefreshClick(const IInspectable& sender, const Windows::UI::Xaml::RoutedEventArgs& eventArgs);
         void _OnGitHubNewIssueClick(const IInspectable& sender, const Windows::UI::Xaml::RoutedEventArgs& eventArgs);
@@ -749,7 +765,7 @@ namespace winrt::TerminalApp::implementation
         void _ShowGitHubMergeOverlay(const GitHubCliHelper::GhItem& pr);
         void _ShowGitHubNewIssueOverlay();
         void _RunGitHubActionAsync(const std::wstring& busyText, std::function<bool(std::wstring& outError)> work, bool refreshAfter = true);
-        void _SpinUpAgentForGitHubItem(const GitHubCliHelper::GhItem& item);
+        void _SpinUpAgentForGitHubItem(const GitHubCliHelper::GhItem& item, std::wstring_view groupOverride = {});
         void _EnsureOpenGitHubCacheForRepo(const std::wstring& repoSlug, bool forceRefresh = false);
         void _CollectOpenRefsForTab(const winrt::com_ptr<Tab>& tabPtr,
                                     std::vector<GitHubCliHelper::GhItem>& outOpenPrs,

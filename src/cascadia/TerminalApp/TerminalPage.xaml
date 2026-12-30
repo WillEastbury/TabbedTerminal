@@ -160,6 +160,7 @@
                     <Grid.ColumnDefinitions>
                         <ColumnDefinition Width="*" />
                         <ColumnDefinition Width="Auto" />
+                        <ColumnDefinition Width="Auto" />
                     </Grid.ColumnDefinitions>
                     <TextBox x:Name="GitHubSearchBox"
                              Grid.Column="0"
@@ -172,13 +173,26 @@
                               Grid.Column="1"
                               FontSize="11"
                               MinHeight="26"
-                              MinWidth="68"
+                              MinWidth="64"
                               Padding="6,2"
                               SelectionChanged="_OnGitHubStateChanged"
                               ToolTipService.ToolTip="Filter state">
                         <ComboBoxItem Content="Open" />
                         <ComboBoxItem Content="All" />
                         <ComboBoxItem Content="Closed" />
+                    </ComboBox>
+                    <ComboBox x:Name="GitHubSortCombo"
+                              Grid.Column="2"
+                              FontSize="11"
+                              MinHeight="26"
+                              MinWidth="74"
+                              Padding="6,2"
+                              SelectedIndex="0"
+                              SelectionChanged="_OnGitHubSortChanged"
+                              ToolTipService.ToolTip="Sort PRs &amp; Issues">
+                        <ComboBoxItem Content="# Desc" />
+                        <ComboBoxItem Content="# Asc" />
+                        <ComboBoxItem Content="Swarm" />
                     </ComboBox>
                 </Grid>
 
@@ -429,6 +443,7 @@
                     <ColumnDefinition Width="*" />
                     <ColumnDefinition Width="*" />
                     <ColumnDefinition Width="Auto" />
+                    <ColumnDefinition Width="Auto" />
                 </Grid.ColumnDefinitions>
                 <ComboBox x:Name="SidebarGroupByCombo"
                           Grid.Column="0"
@@ -460,8 +475,19 @@
                     <ComboBoxItem Content="Issue" />
                     <ComboBoxItem Content="Folder" />
                 </ComboBox>
-                <Button x:Name="SidebarCollapseToggleButton"
+                <Button x:Name="SidebarNewSwarmButton"
                         Grid.Column="2"
+                        Margin="0,0,3,0"
+                        Padding="6,4"
+                        MinWidth="26"
+                        MinHeight="26"
+                        Click="_OnNewSwarmButtonClick"
+                        Content="&#xE902;"
+                        FontFamily="{ThemeResource SymbolThemeFontFamily}"
+                        FontSize="11"
+                        ToolTipService.ToolTip="Create New Empty Swarm" />
+                <Button x:Name="SidebarCollapseToggleButton"
+                        Grid.Column="3"
                         Padding="6,4"
                         MinWidth="26"
                         MinHeight="26"
